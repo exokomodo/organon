@@ -24,6 +24,7 @@ func (s *Service) GraphExpand(ctx context.Context, req GraphExpandRequest) (*Gra
 	now := s.now()
 	nowStr := formatTime(now)
 	var resp *GraphMutationResponse
+	var emittedSeq int64
 
 	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
 		if cached, ok, idErr := checkIdempotency[GraphMutationResponse](ctx, tx, req.RunID, req.IdempotencyKey, "graph_expand"); idErr != nil {
@@ -187,6 +188,10 @@ func (s *Service) GraphExpand(ctx context.Context, req GraphExpandRequest) (*Gra
 		if err != nil {
 			return err
 		}
+		emittedSeq, err = tx.LatestEventSeq(ctx, run.RunID)
+		if err != nil {
+			return err
+		}
 
 		slices.Sort(addedNodeIDs)
 		resp = &GraphMutationResponse{
@@ -201,6 +206,7 @@ func (s *Service) GraphExpand(ctx context.Context, req GraphExpandRequest) (*Gra
 	if err != nil {
 		return nil, err
 	}
+	s.notifyEvent(resp.RunID, emittedSeq)
 	return resp, nil
 }
 
@@ -216,6 +222,7 @@ func (s *Service) GraphPatch(ctx context.Context, req GraphPatchRequest) (*Graph
 	now := s.now()
 	nowStr := formatTime(now)
 	var resp *GraphMutationResponse
+	var emittedSeq int64
 
 	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
 		if cached, ok, idErr := checkIdempotency[GraphMutationResponse](ctx, tx, req.RunID, req.IdempotencyKey, "graph_patch"); idErr != nil {
@@ -520,6 +527,10 @@ func (s *Service) GraphPatch(ctx context.Context, req GraphPatchRequest) (*Graph
 		if err != nil {
 			return err
 		}
+		emittedSeq, err = tx.LatestEventSeq(ctx, run.RunID)
+		if err != nil {
+			return err
+		}
 
 		slices.Sort(addedNodeIDs)
 		resp = &GraphMutationResponse{
@@ -534,6 +545,7 @@ func (s *Service) GraphPatch(ctx context.Context, req GraphPatchRequest) (*Graph
 	if err != nil {
 		return nil, err
 	}
+	s.notifyEvent(resp.RunID, emittedSeq)
 	return resp, nil
 }
 
@@ -547,6 +559,7 @@ func (s *Service) GateRequest(ctx context.Context, req GateRequestInput) (*GateR
 	now := s.now()
 	nowStr := formatTime(now)
 	var resp *GateRequestResponse
+	var emittedSeq int64
 
 	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
 		if cached, ok, idErr := checkIdempotency[GateRequestResponse](ctx, tx, req.RunID, req.IdempotencyKey, "gate_request"); idErr != nil {
@@ -560,7 +573,7 @@ func (s *Service) GateRequest(ctx context.Context, req GateRequestInput) (*GateR
 		if err != nil {
 			return mapStoreNotFound(err)
 		}
-		if err := s.sweepExpiredLeases(ctx, tx, run, now); err != nil {
+		if _, _, err := s.sweepExpiredLeases(ctx, tx, run, now); err != nil {
 			return err
 		}
 
@@ -637,7 +650,7 @@ func (s *Service) GateRequest(ctx context.Context, req GateRequestInput) (*GateR
 			return err
 		}
 
-		if _, err := tx.AppendEvent(ctx, &store.EventRow{
+		gateSeq, err := tx.AppendEvent(ctx, &store.EventRow{
 			RunID:         run.RunID,
 			TS:            nowStr,
 			ActorType:     "agent",
@@ -651,9 +664,11 @@ func (s *Service) GateRequest(ctx context.Context, req GateRequestInput) (*GateR
 				"checkpoint_id": chk.CheckpointID,
 				"context":       gateCtx,
 			}),
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
+		emittedSeq = gateSeq
 
 		resp = &GateRequestResponse{
 			GateID:        gateID,
@@ -667,6 +682,7 @@ func (s *Service) GateRequest(ctx context.Context, req GateRequestInput) (*GateR
 	if err != nil {
 		return nil, err
 	}
+	s.notifyEvent(req.RunID, emittedSeq)
 	return resp, nil
 }
 
@@ -687,6 +703,7 @@ func (s *Service) GateResolve(ctx context.Context, req GateResolveRequest) (*Gat
 	now := s.now()
 	nowStr := formatTime(now)
 	var resp *GateResolveResponse
+	var emittedSeq int64
 
 	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
 		if cached, ok, idErr := checkIdempotency[GateResolveResponse](ctx, tx, req.RunID, req.IdempotencyKey, "gate_resolve"); idErr != nil {
@@ -882,10 +899,12 @@ func (s *Service) GateResolve(ctx context.Context, req GateResolveRequest) (*Gat
 			RunStatus:       run.Status,
 			EventSeq:        evSeq,
 		}
+		emittedSeq = evSeq
 		return saveIdempotency(ctx, tx, req.RunID, req.IdempotencyKey, "gate_resolve", resp, now)
 	})
 	if err != nil {
 		return nil, err
 	}
+	s.notifyEvent(req.RunID, emittedSeq)
 	return resp, nil
 }

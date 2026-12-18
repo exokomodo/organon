@@ -12,6 +12,8 @@ import (
 type Options struct {
 	AllowLocalValidators bool
 	VisualizerBaseURL    string
+	VisualizerToken      string
+	OnEvent              func(runID string, seq int64)
 	Now                  func() time.Time
 }
 
@@ -592,4 +594,89 @@ type GraphEventsResponse struct {
 	Events       []EventView `json:"events"`
 	NextAfterSeq int64       `json:"next_after_seq"`
 	HasMore      bool        `json:"has_more"`
+}
+
+// --- Read & Operator Helper Views (Phase 2 Hub & MCP Resources) ---
+
+// RunSummaryView summarizes a single run in ListRuns.
+type RunSummaryView struct {
+	RunID         string         `json:"run_id"`
+	GraphID       string         `json:"graph_id"`
+	Title         string         `json:"title"`
+	Status        string         `json:"status"`
+	Revision      int            `json:"revision"`
+	TotalSteps    int            `json:"total_steps"`
+	MaxTotalSteps int            `json:"max_total_steps"`
+	Counts        map[string]int `json:"counts"`
+	OpenGateCount int            `json:"open_gate_count"`
+	CreatedAt     string         `json:"created_at"`
+	UpdatedAt     string         `json:"updated_at"`
+	VisualizerURL string         `json:"visualizer_url,omitempty"`
+}
+
+// NodeAttemptView is the JSON representation of a historical node execution attempt.
+type NodeAttemptView struct {
+	Attempt     int            `json:"attempt"`
+	AgentID     string         `json:"agent_id,omitempty"`
+	LeaseID     string         `json:"lease_id,omitempty"`
+	Status      string         `json:"status"`
+	StartedAt   string         `json:"started_at"`
+	FinishedAt  string         `json:"finished_at,omitempty"`
+	Summary     string         `json:"summary,omitempty"`
+	Diagnostics map[string]any `json:"diagnostics,omitempty"`
+	StateDelta  map[string]any `json:"state_delta,omitempty"`
+}
+
+// NodeDetailView returns full node metadata, attempt history, artifacts, node events, and failure context.
+type NodeDetailView struct {
+	RunID          string            `json:"run_id"`
+	Node           NodeView          `json:"node"`
+	Attempts       []NodeAttemptView `json:"attempts"`
+	Artifacts      []ArtifactView    `json:"artifacts"`
+	Events         []EventView       `json:"events,omitempty"`
+	FailureContext map[string]any    `json:"failure_context,omitempty"`
+}
+
+// RunStateView returns the current materialized shared state and reducer schema for a run.
+type RunStateView struct {
+	RunID       string         `json:"run_id"`
+	Revision    int            `json:"revision"`
+	StrictState bool           `json:"strict_state"`
+	StateSchema reducer.Schema `json:"state_schema"`
+	State       map[string]any `json:"state"`
+}
+
+// CheckpointView summarizes a durable run checkpoint.
+type CheckpointView struct {
+	CheckpointID string `json:"checkpoint_id"`
+	RunID        string `json:"run_id"`
+	EventSeq     int64  `json:"event_seq"`
+	Label        string `json:"label"`
+	Reason       string `json:"reason"`
+	CreatedAt    string `json:"created_at"`
+}
+
+// SweptRunEvents pairs a run ID with the latest event sequence emitted during a lease sweep.
+type SweptRunEvents struct {
+	RunID    string `json:"run_id"`
+	EventSeq int64  `json:"event_seq"`
+}
+
+// SetRunPausedRequest configures operator pause/resume transitions.
+type SetRunPausedRequest struct {
+	RunID  string `json:"run_id"`
+	Paused bool   `json:"paused"`
+	Actor  string `json:"actor,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// OverrideNodeRequest configures manual operator overrides on a node.
+type OverrideNodeRequest struct {
+	RunID       string `json:"run_id"`
+	NodeID      string `json:"node_id"`
+	Action      string `json:"action"` // retry, release_lease, bump_budget
+	Actor       string `json:"actor,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	EdgeID      string `json:"edge_id,omitempty"`
+	ExtraBudget int    `json:"extra_budget,omitempty"`
 }

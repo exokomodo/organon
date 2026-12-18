@@ -2,12 +2,19 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/exokomodo/organon/internal/engine"
+	"github.com/exokomodo/organon/internal/hub"
+	"github.com/exokomodo/organon/internal/paths"
+	"github.com/exokomodo/organon/internal/store"
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestRunVersionJSON(t *testing.T) {
@@ -264,5 +271,115 @@ func TestCLIEndToEndWorkflowAndErrorEnvelope(t *testing.T) {
 	_ = json.Unmarshal(out, &rbResp)
 	if rbResp.RestoredRunID == "" || rbResp.RestoredRunID == submitResp.RunID {
 		t.Fatalf("unexpected fork rollback response: %+v", rbResp)
+	}
+}
+
+func TestRunMCPStdioSubcommand(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	var stderr bytes.Buffer
+
+	codeCh := make(chan int, 1)
+	go func() {
+		codeCh <- runWithContext(ctx, []string{"mcp", "--db", dbPath}, c2sR, s2cW, &stderr)
+	}()
+
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "cli-mcp-test", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &sdkmcp.IOTransport{Reader: s2cR, Writer: c2sW}, nil)
+	if err != nil {
+		t.Fatalf("connect organon mcp: %v (stderr=%s)", err, stderr.String())
+	}
+
+	tools, err := session.ListTools(ctx, nil)
+	if err != nil || len(tools.Tools) != len(engine.ToolNames()) {
+		t.Fatalf("ListTools = %d (%v), want %d", len(tools.Tools), err, len(engine.ToolNames()))
+	}
+
+	res, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "graph_submit",
+		Arguments: map[string]any{
+			"graph_id": "cmd-mcp",
+			"title":    "Cmd MCP Test",
+			"nodes":    []map[string]any{{"id": "a", "kind": "task", "title": "A"}},
+			"edges":    []map[string]any{},
+		},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("graph_submit over organon mcp failed: err=%v res=%+v", err, res)
+	}
+
+	_ = session.Close()
+	_ = c2sW.Close()
+	_ = s2cR.Close()
+	cancel()
+
+	if code := <-codeCh; code != 0 {
+		t.Fatalf("organon mcp exit code = %d, stderr = %s", code, stderr.String())
+	}
+}
+
+func TestDoctorAndCLIWithLiveHub(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	resolved, err := paths.ResolveDB(dbPath, "")
+	if err != nil {
+		t.Fatalf("ResolveDB: %v", err)
+	}
+
+	st, err := store.Open(resolved.DBPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	svc := engine.New(st, engine.Options{})
+	srv, err := hub.NewServer(svc, hub.ServerOptions{
+		Paths:   resolved,
+		Version: version,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := srv.Start(ctx); err != nil {
+		cancel()
+		t.Fatalf("hub Start: %v", err)
+	}
+	defer func() {
+		cancel()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer shutCancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	// organon doctor --json reports live hub metadata.
+	var docOut, docErr bytes.Buffer
+	if code := run([]string{"doctor", "--db", dbPath, "--json"}, &docOut, &docErr); code != 0 {
+		t.Fatalf("doctor exit=%d stderr=%s", code, docErr.String())
+	}
+	var report doctorReport
+	if err := json.Unmarshal(docOut.Bytes(), &report); err != nil {
+		t.Fatalf("decode doctor report: %v\n%s", err, docOut.String())
+	}
+	if report.Hub == nil || report.Hub.Status != "ok" || report.Hub.PID != srv.Info().PID {
+		t.Fatalf("expected live hub in doctor report, got %+v", report.Hub)
+	}
+
+	// organon cli graph_submit populates visualizer_url with base URL + token.
+	var cliOut, cliErr bytes.Buffer
+	payload := `{"graph_id":"cli-hub","title":"CLI With Hub","nodes":[{"id":"t1","kind":"task","title":"T1"}],"edges":[]}`
+	if code := run([]string{"cli", "graph_submit", "--db", dbPath, "--json", payload}, &cliOut, &cliErr); code != 0 {
+		t.Fatalf("cli graph_submit exit=%d stdout=%s stderr=%s", code, cliOut.String(), cliErr.String())
+	}
+	var sub engine.GraphSubmitResponse
+	if err := json.Unmarshal(cliOut.Bytes(), &sub); err != nil {
+		t.Fatalf("decode cli submit: %v", err)
+	}
+	if !strings.HasPrefix(sub.VisualizerURL, srv.Info().BaseURL+"/runs/") || !strings.Contains(sub.VisualizerURL, "token="+srv.Info().Token) {
+		t.Fatalf("expected tokenized visualizer_url from live hub, got %q", sub.VisualizerURL)
 	}
 }

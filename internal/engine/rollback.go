@@ -20,6 +20,7 @@ func (s *Service) GraphCheckpoint(ctx context.Context, req GraphCheckpointReques
 	now := s.now()
 	nowStr := formatTime(now)
 	var resp *GraphCheckpointResponse
+	var emittedSeq int64
 
 	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
 		if cached, ok, idErr := checkIdempotency[GraphCheckpointResponse](ctx, tx, req.RunID, req.IdempotencyKey, "graph_checkpoint"); idErr != nil {
@@ -39,7 +40,7 @@ func (s *Service) GraphCheckpoint(ctx context.Context, req GraphCheckpointReques
 			return err
 		}
 
-		if _, err := tx.AppendEvent(ctx, &store.EventRow{
+		chkSeq, err := tx.AppendEvent(ctx, &store.EventRow{
 			RunID:         run.RunID,
 			TS:            nowStr,
 			ActorType:     "agent",
@@ -51,9 +52,11 @@ func (s *Service) GraphCheckpoint(ctx context.Context, req GraphCheckpointReques
 				"label":         chk.Label,
 				"event_seq":     chk.EventSeq,
 			}),
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
+		emittedSeq = chkSeq
 
 		resp = &GraphCheckpointResponse{
 			CheckpointID: chk.CheckpointID,
@@ -67,6 +70,7 @@ func (s *Service) GraphCheckpoint(ctx context.Context, req GraphCheckpointReques
 	if err != nil {
 		return nil, err
 	}
+	s.notifyEvent(req.RunID, emittedSeq)
 	return resp, nil
 }
 
@@ -89,6 +93,8 @@ func (s *Service) GraphRollback(ctx context.Context, req GraphRollbackRequest) (
 	now := s.now()
 	nowStr := formatTime(now)
 	var resp *GraphRollbackResponse
+	var emittedRunID string
+	var emittedSeq int64
 
 	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
 		if cached, ok, idErr := checkIdempotency[GraphRollbackResponse](ctx, tx, req.RunID, req.IdempotencyKey, "graph_rollback"); idErr != nil {
@@ -242,7 +248,7 @@ func (s *Service) GraphRollback(ctx context.Context, req GraphRollbackRequest) (
 				}
 			}
 
-			if _, err := tx.AppendEvent(ctx, &store.EventRow{
+			rbSeq, err := tx.AppendEvent(ctx, &store.EventRow{
 				RunID:         origRun.RunID,
 				TS:            nowStr,
 				ActorType:     "human",
@@ -256,9 +262,12 @@ func (s *Service) GraphRollback(ctx context.Context, req GraphRollbackRequest) (
 					"revoked_leases":  revokedLeases,
 					"reason":          req.Reason,
 				}),
-			}); err != nil {
+			})
+			if err != nil {
 				return err
 			}
+			emittedRunID = origRun.RunID
+			emittedSeq = rbSeq
 
 			readyNodes, err := listReadyNodeIDs(ctx, tx, origRun.RunID)
 			if err != nil {
@@ -336,7 +345,7 @@ func (s *Service) GraphRollback(ctx context.Context, req GraphRollbackRequest) (
 				}
 			}
 
-			if _, err := tx.AppendEvent(ctx, &store.EventRow{
+			forkSeq, err := tx.AppendEvent(ctx, &store.EventRow{
 				RunID:         forkRunID,
 				TS:            nowStr,
 				ActorType:     "human",
@@ -349,9 +358,12 @@ func (s *Service) GraphRollback(ctx context.Context, req GraphRollbackRequest) (
 					"restored_to_seq":           restoredSeq,
 					"reason":                    req.Reason,
 				}),
-			}); err != nil {
+			})
+			if err != nil {
 				return err
 			}
+			emittedRunID = forkRunID
+			emittedSeq = forkSeq
 
 			if _, err := tx.SaveCheckpoint(ctx, newID("chk"), forkRunID, "fork_initial", "auto", nowStr); err != nil {
 				return err
@@ -377,6 +389,7 @@ func (s *Service) GraphRollback(ctx context.Context, req GraphRollbackRequest) (
 	if err != nil {
 		return nil, err
 	}
+	s.notifyEvent(emittedRunID, emittedSeq)
 	return resp, nil
 }
 
@@ -674,6 +687,16 @@ func replayEventsOntoSnapshot(snap *store.CheckpointSnapshot, events []store.Eve
 		case "run.status_changed":
 			if st, ok := payload["status"].(string); ok && st != "" {
 				snap.Run.Status = st
+			}
+
+		case "run.paused":
+			snap.Run.Status = "paused"
+
+		case "run.resumed":
+			if st, ok := payload["status"].(string); ok && st != "" {
+				snap.Run.Status = st
+			} else {
+				snap.Run.Status = "running"
 			}
 		}
 

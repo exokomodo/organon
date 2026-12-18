@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/exokomodo/organon/internal/expr"
@@ -22,10 +24,11 @@ const (
 	maxLeaseTTL        = 3600
 )
 
-// Service implements Organon's 14-tool work-graph engine over a SQLite WAL store.
+// Service implements Organon's 15-tool work-graph engine over a SQLite WAL store.
 type Service struct {
 	store *store.Store
 	opts  Options
+	mu    sync.RWMutex
 }
 
 // New constructs a new engine Service backed by st.
@@ -36,19 +39,57 @@ func New(st *store.Store, opts Options) *Service {
 	return &Service{store: st, opts: opts}
 }
 
+// SetVisualizer updates the visualizer base URL and CSRF token used to format visualizer_url fields.
+func (s *Service) SetVisualizer(baseURL, token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.opts.VisualizerBaseURL = baseURL
+	s.opts.VisualizerToken = token
+}
+
+// SetOnEvent installs an optional post-commit callback notified whenever a run appends new events.
+func (s *Service) SetOnEvent(fn func(runID string, seq int64)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.opts.OnEvent = fn
+}
+
+func (s *Service) notifyEvent(runID string, seq int64) {
+	if runID == "" || seq <= 0 {
+		return
+	}
+	s.mu.RLock()
+	fn := s.opts.OnEvent
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(runID, seq)
+	}
+}
+
 func (s *Service) now() time.Time {
 	return s.opts.Now().UTC()
 }
 
 func (s *Service) visualizerURL(runID, gateID string) string {
+	s.mu.RLock()
 	base := strings.TrimRight(s.opts.VisualizerBaseURL, "/")
+	token := strings.TrimSpace(s.opts.VisualizerToken)
+	s.mu.RUnlock()
 	if base == "" {
 		return ""
 	}
+	u := fmt.Sprintf("%s/runs/%s", base, url.PathEscape(runID))
+	var params []string
 	if gateID != "" {
-		return fmt.Sprintf("%s/runs/%s?gate=%s", base, runID, gateID)
+		params = append(params, "gate="+url.QueryEscape(gateID))
 	}
-	return fmt.Sprintf("%s/runs/%s", base, runID)
+	if token != "" {
+		params = append(params, "token="+url.QueryEscape(token))
+	}
+	if len(params) > 0 {
+		return u + "?" + strings.Join(params, "&")
+	}
+	return u
 }
 
 // GraphSubmit creates a validated work-graph run, activates initial root nodes, and saves an initial checkpoint.
@@ -158,6 +199,7 @@ func (s *Service) GraphSubmit(ctx context.Context, req GraphSubmitRequest) (*Gra
 	}
 
 	var resp *GraphSubmitResponse
+	var emittedSeq int64
 	err = s.store.WithTx(ctx, func(tx *store.Tx) error {
 		if cached, ok, idErr := checkIdempotency[GraphSubmitResponse](ctx, tx, globalSubmitScope, req.IdempotencyKey, "graph_submit"); idErr != nil {
 			return idErr
@@ -220,6 +262,11 @@ func (s *Service) GraphSubmit(ctx context.Context, req GraphSubmitRequest) (*Gra
 			return err
 		}
 
+		emittedSeq, err = tx.LatestEventSeq(ctx, runID)
+		if err != nil {
+			return err
+		}
+
 		resp = &GraphSubmitResponse{
 			RunID:          runID,
 			GraphID:        run.GraphID,
@@ -235,6 +282,7 @@ func (s *Service) GraphSubmit(ctx context.Context, req GraphSubmitRequest) (*Gra
 	if err != nil {
 		return nil, err
 	}
+	s.notifyEvent(resp.RunID, emittedSeq)
 	return resp, nil
 }
 
@@ -249,104 +297,121 @@ func (s *Service) GraphStatus(ctx context.Context, req GraphStatusRequest) (*Gra
 
 	now := s.now()
 	var resp *GraphStatusResponse
+	var sweptSeq int64
 	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
 		run, err := tx.GetRun(ctx, req.RunID)
 		if err != nil {
 			return mapStoreNotFound(err)
 		}
-		if err := s.sweepExpiredLeases(ctx, tx, run, now); err != nil {
+		if swept, seq, err := s.sweepExpiredLeases(ctx, tx, run, now); err != nil {
 			return err
+		} else if swept {
+			sweptSeq = seq
 		}
-		nodes, err := tx.ListNodes(ctx, req.RunID)
+		out, err := s.buildGraphStatusInTx(ctx, tx, run, includeNodes, includeEdges, includeState, req.StatusFilter)
 		if err != nil {
 			return err
 		}
-		edges, err := tx.ListEdges(ctx, req.RunID)
-		if err != nil {
-			return err
-		}
-		openGates, err := tx.ListOpenGates(ctx, req.RunID)
-		if err != nil {
-			return err
-		}
-
-		counts := map[string]int{
-			"pending":     0,
-			"ready":       0,
-			"in_progress": 0,
-			"blocked":     0,
-			"passed":      0,
-			"failed":      0,
-			"skipped":     0,
-		}
-		for _, n := range nodes {
-			counts[n.Status]++
-		}
-
-		gateViews := make([]GateView, 0, len(openGates))
-		for _, g := range openGates {
-			gateViews = append(gateViews, toGateView(g))
-		}
-
-		activeCycles := make([]ActiveCycleView, 0)
-		for _, e := range edges {
-			if e.IsBackEdge {
-				activeCycles = append(activeCycles, ActiveCycleView{
-					EdgeID:         e.ID,
-					From:           e.FromNode,
-					To:             e.ToNode,
-					TraversalCount: e.TraversalCount,
-					MaxTraversals:  e.MaxTraversals,
-				})
-			}
-		}
-
-		out := &GraphStatusResponse{
-			RunID:         run.RunID,
-			GraphID:       run.GraphID,
-			Title:         run.Title,
-			Status:        run.Status,
-			Revision:      run.Revision,
-			TotalSteps:    run.TotalSteps,
-			MaxTotalSteps: run.MaxTotalSteps,
-			Counts:        counts,
-			OpenGates:     gateViews,
-			ActiveCycles:  activeCycles,
-			VisualizerURL: s.visualizerURL(run.RunID, ""),
-		}
-
-		if includeState {
-			out.State = decodeMap(run.StateJSON)
-		}
-		if includeNodes {
-			filterSet := make(map[string]bool, len(req.StatusFilter))
-			for _, st := range req.StatusFilter {
-				filterSet[st] = true
-			}
-			views := make([]NodeView, 0, len(nodes))
-			for _, n := range nodes {
-				if len(filterSet) > 0 && !filterSet[n.Status] {
-					continue
-				}
-				views = append(views, toNodeView(n))
-			}
-			out.Nodes = views
-		}
-		if includeEdges {
-			eviews := make([]EdgeView, 0, len(edges))
-			for _, e := range edges {
-				eviews = append(eviews, toEdgeView(e))
-			}
-			out.Edges = eviews
-		}
-
 		resp = out
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	s.notifyEvent(req.RunID, sweptSeq)
 	return resp, nil
+}
+
+func (s *Service) buildGraphStatusInTx(
+	ctx context.Context,
+	tx *store.Tx,
+	run *store.RunRow,
+	includeNodes, includeEdges, includeState bool,
+	statusFilter []string,
+) (*GraphStatusResponse, error) {
+	nodes, err := tx.ListNodes(ctx, run.RunID)
+	if err != nil {
+		return nil, err
+	}
+	edges, err := tx.ListEdges(ctx, run.RunID)
+	if err != nil {
+		return nil, err
+	}
+	openGates, err := tx.ListOpenGates(ctx, run.RunID)
+	if err != nil {
+		return nil, err
+	}
+
+	counts := map[string]int{
+		"pending":     0,
+		"ready":       0,
+		"in_progress": 0,
+		"blocked":     0,
+		"passed":      0,
+		"failed":      0,
+		"skipped":     0,
+	}
+	for _, n := range nodes {
+		counts[n.Status]++
+	}
+
+	gateViews := make([]GateView, 0, len(openGates))
+	for _, g := range openGates {
+		gateViews = append(gateViews, toGateView(g))
+	}
+
+	activeCycles := make([]ActiveCycleView, 0)
+	for _, e := range edges {
+		if e.IsBackEdge {
+			activeCycles = append(activeCycles, ActiveCycleView{
+				EdgeID:         e.ID,
+				From:           e.FromNode,
+				To:             e.ToNode,
+				TraversalCount: e.TraversalCount,
+				MaxTraversals:  e.MaxTraversals,
+			})
+		}
+	}
+
+	out := &GraphStatusResponse{
+		RunID:         run.RunID,
+		GraphID:       run.GraphID,
+		Title:         run.Title,
+		Status:        run.Status,
+		Revision:      run.Revision,
+		TotalSteps:    run.TotalSteps,
+		MaxTotalSteps: run.MaxTotalSteps,
+		Counts:        counts,
+		OpenGates:     gateViews,
+		ActiveCycles:  activeCycles,
+		VisualizerURL: s.visualizerURL(run.RunID, ""),
+	}
+
+	if includeState {
+		out.State = decodeMap(run.StateJSON)
+	}
+	if includeNodes {
+		filterSet := make(map[string]bool, len(statusFilter))
+		for _, st := range statusFilter {
+			filterSet[st] = true
+		}
+		views := make([]NodeView, 0, len(nodes))
+		for _, n := range nodes {
+			if len(filterSet) > 0 && !filterSet[n.Status] {
+				continue
+			}
+			views = append(views, toNodeView(n))
+		}
+		out.Nodes = views
+	}
+	if includeEdges {
+		eviews := make([]EdgeView, 0, len(edges))
+		for _, e := range edges {
+			eviews = append(eviews, toEdgeView(e))
+		}
+		out.Edges = eviews
+	}
+	return out, nil
 }
 
 // GraphNextWork sweeps expired leases and returns ranked ready nodes with redacted state slices.
@@ -364,13 +429,16 @@ func (s *Service) GraphNextWork(ctx context.Context, req GraphNextWorkRequest) (
 
 	now := s.now()
 	var resp *GraphNextWorkResponse
+	var sweptSeq int64
 	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
 		run, err := tx.GetRun(ctx, req.RunID)
 		if err != nil {
 			return mapStoreNotFound(err)
 		}
-		if err := s.sweepExpiredLeases(ctx, tx, run, now); err != nil {
+		if swept, seq, err := s.sweepExpiredLeases(ctx, tx, run, now); err != nil {
 			return err
+		} else if swept {
+			sweptSeq = seq
 		}
 
 		policy := decodeIsolationPolicy(run.IsolationPolicyJSON)
@@ -431,35 +499,37 @@ func (s *Service) GraphNextWork(ctx context.Context, req GraphNextWorkRequest) (
 
 		state := decodeMap(run.StateJSON)
 		readyWork := make([]WorkItem, 0, limit)
-		for _, n := range readyCandidates {
-			if len(readyWork) >= limit {
-				break
-			}
-			comp := strVal(n.Compartment)
-			if req.Compartment != "" && comp != req.Compartment {
-				continue
-			}
-			if !capabilitiesSatisfied(decodeStringSlice(n.CapabilitiesJSON), req.Capabilities) {
-				continue
-			}
-			if policy != nil && comp != "" && len(seenComps) > 0 {
-				tainted := false
-				for _, prev := range seenComps {
-					if compartmentsDisjoint(policy, prev, comp) {
-						tainted = true
-						break
-					}
+		if run.Status != "paused" {
+			for _, n := range readyCandidates {
+				if len(readyWork) >= limit {
+					break
 				}
-				if tainted {
+				comp := strVal(n.Compartment)
+				if req.Compartment != "" && comp != req.Compartment {
 					continue
 				}
-			}
+				if !capabilitiesSatisfied(decodeStringSlice(n.CapabilitiesJSON), req.Capabilities) {
+					continue
+				}
+				if policy != nil && comp != "" && len(seenComps) > 0 {
+					tainted := false
+					for _, prev := range seenComps {
+						if compartmentsDisjoint(policy, prev, comp) {
+							tainted = true
+							break
+						}
+					}
+					if tainted {
+						continue
+					}
+				}
 
-			item, err := buildWorkItem(ctx, tx, run.RunID, n, state, nodeByID, edges, policy)
-			if err != nil {
-				return err
+				item, err := buildWorkItem(ctx, tx, run.RunID, n, state, nodeByID, edges, policy)
+				if err != nil {
+					return err
+				}
+				readyWork = append(readyWork, item)
 			}
-			readyWork = append(readyWork, item)
 		}
 
 		gateViews := make([]GateView, 0, len(openGates))
@@ -479,6 +549,7 @@ func (s *Service) GraphNextWork(ctx context.Context, req GraphNextWorkRequest) (
 	if err != nil {
 		return nil, err
 	}
+	s.notifyEvent(req.RunID, sweptSeq)
 	return resp, nil
 }
 
@@ -500,6 +571,7 @@ func (s *Service) NodeClaim(ctx context.Context, req NodeClaimRequest) (*NodeCla
 	expiresStr := formatTime(now.Add(time.Duration(ttl) * time.Second))
 
 	var resp *NodeClaimResponse
+	var emittedSeq int64
 	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
 		if cached, ok, idErr := checkIdempotency[NodeClaimResponse](ctx, tx, req.RunID, req.IdempotencyKey, "node_claim"); idErr != nil {
 			return idErr
@@ -512,8 +584,14 @@ func (s *Service) NodeClaim(ctx context.Context, req NodeClaimRequest) (*NodeCla
 		if err != nil {
 			return mapStoreNotFound(err)
 		}
-		if err := s.sweepExpiredLeases(ctx, tx, run, now); err != nil {
+		if _, _, err := s.sweepExpiredLeases(ctx, tx, run, now); err != nil {
 			return err
+		}
+		if run.Status == "paused" {
+			return NewError(ErrNodeNotReady, fmt.Sprintf("run %q is paused", run.RunID), map[string]any{
+				"run_id":     run.RunID,
+				"run_status": run.Status,
+			})
 		}
 
 		if run.TotalSteps >= run.MaxTotalSteps {
@@ -591,7 +669,7 @@ func (s *Service) NodeClaim(ctx context.Context, req NodeClaimRequest) (*NodeCla
 			}
 		}
 
-		if _, err := tx.AppendEvent(ctx, &store.EventRow{
+		claimSeq, err := tx.AppendEvent(ctx, &store.EventRow{
 			RunID:         run.RunID,
 			TS:            nowStr,
 			ActorType:     "agent",
@@ -606,9 +684,11 @@ func (s *Service) NodeClaim(ctx context.Context, req NodeClaimRequest) (*NodeCla
 				"session_id":       req.SessionID,
 				"compartment":      comp,
 			}),
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
+		emittedSeq = claimSeq
 
 		allNodes, err := tx.ListNodes(ctx, run.RunID)
 		if err != nil {
@@ -641,6 +721,7 @@ func (s *Service) NodeClaim(ctx context.Context, req NodeClaimRequest) (*NodeCla
 	if err != nil {
 		return nil, err
 	}
+	s.notifyEvent(resp.RunID, emittedSeq)
 	return resp, nil
 }
 
@@ -770,6 +851,7 @@ func (s *Service) NodeProgress(ctx context.Context, req NodeProgressRequest) (*N
 	if err != nil {
 		return nil, err
 	}
+	s.notifyEvent(req.RunID, resp.EventSeq)
 	return resp, nil
 }
 
@@ -824,6 +906,7 @@ func (s *Service) NodeComplete(ctx context.Context, req NodeCompleteRequest) (*N
 	now := s.now()
 	nowStr := formatTime(now)
 	var resp *NodeCompleteResponse
+	var emittedSeq int64
 
 	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
 		if cached, ok, idErr := checkIdempotency[NodeCompleteResponse](ctx, tx, req.RunID, req.IdempotencyKey, "node_complete"); idErr != nil {
@@ -881,6 +964,7 @@ func (s *Service) NodeComplete(ctx context.Context, req NodeCompleteRequest) (*N
 				StateRevision:    run.Revision,
 				EventSeq:         failResp.EventSeq,
 			}
+			emittedSeq = failResp.EventSeq
 			return saveIdempotency(ctx, tx, req.RunID, req.IdempotencyKey, "node_complete", resp, now)
 		}
 
@@ -1097,11 +1181,13 @@ func (s *Service) NodeComplete(ctx context.Context, req NodeCompleteRequest) (*N
 			StateRevision:    run.Revision,
 			EventSeq:         evSeq,
 		}
+		emittedSeq = evSeq
 		return saveIdempotency(ctx, tx, req.RunID, req.IdempotencyKey, "node_complete", resp, now)
 	})
 	if err != nil {
 		return nil, err
 	}
+	s.notifyEvent(resp.RunID, emittedSeq)
 	return resp, nil
 }
 
@@ -1117,6 +1203,7 @@ func (s *Service) NodeFail(ctx context.Context, req NodeFailRequest) (*NodeFailR
 
 	now := s.now()
 	var resp *NodeFailResponse
+	var emittedSeq int64
 	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
 		if cached, ok, idErr := checkIdempotency[NodeFailResponse](ctx, tx, req.RunID, req.IdempotencyKey, "node_fail"); idErr != nil {
 			return idErr
@@ -1145,11 +1232,13 @@ func (s *Service) NodeFail(ctx context.Context, req NodeFailRequest) (*NodeFailR
 		if err != nil {
 			return err
 		}
+		emittedSeq = resp.EventSeq
 		return saveIdempotency(ctx, tx, req.RunID, req.IdempotencyKey, "node_fail", resp, now)
 	})
 	if err != nil {
 		return nil, err
 	}
+	s.notifyEvent(resp.RunID, emittedSeq)
 	return resp, nil
 }
 
@@ -1571,7 +1660,7 @@ func (s *Service) validateActiveLease(ctx context.Context, tx *store.Tx, run *st
 	// Check if this specific lease just expired before sweeping.
 	if node.Status == "in_progress" && strVal(node.LeaseID) == leaseID && node.LeaseExpiresAt != nil {
 		if exp, parseErr := parseTime(*node.LeaseExpiresAt); parseErr == nil && !now.Before(exp) {
-			if sweepErr := s.sweepExpiredLeases(ctx, tx, run, now); sweepErr != nil {
+			if _, _, sweepErr := s.sweepExpiredLeases(ctx, tx, run, now); sweepErr != nil {
 				return nil, sweepErr
 			}
 			return nil, NewError(ErrLeaseExpired, fmt.Sprintf("lease %q on node %q has expired", leaseID, nodeID), map[string]any{
@@ -1581,7 +1670,7 @@ func (s *Service) validateActiveLease(ctx context.Context, tx *store.Tx, run *st
 		}
 	}
 
-	if err := s.sweepExpiredLeases(ctx, tx, run, now); err != nil {
+	if _, _, err := s.sweepExpiredLeases(ctx, tx, run, now); err != nil {
 		return nil, err
 	}
 
@@ -1614,13 +1703,14 @@ func (s *Service) validateActiveLease(ctx context.Context, tx *store.Tx, run *st
 	})
 }
 
-func (s *Service) sweepExpiredLeases(ctx context.Context, tx *store.Tx, run *store.RunRow, now time.Time) error {
+func (s *Service) sweepExpiredLeases(ctx context.Context, tx *store.Tx, run *store.RunRow, now time.Time) (bool, int64, error) {
 	nodes, err := tx.ListNodes(ctx, run.RunID)
 	if err != nil {
-		return err
+		return false, 0, err
 	}
 	nowStr := formatTime(now)
 	swept := false
+	var maxSeq int64
 
 	for i := range nodes {
 		n := &nodes[i]
@@ -1643,7 +1733,7 @@ func (s *Service) sweepExpiredLeases(ctx context.Context, tx *store.Tx, run *sto
 			FinishedAt: strPtr(nowStr),
 			Summary:    strPtr("lease expired"),
 		}); err != nil {
-			return err
+			return false, 0, err
 		}
 
 		requeued := n.Attempt < n.MaxRetries
@@ -1660,10 +1750,10 @@ func (s *Service) sweepExpiredLeases(ctx context.Context, tx *store.Tx, run *sto
 		n.AssignedSessionID = nil
 		n.UpdatedAt = nowStr
 		if err := tx.UpdateNode(ctx, n); err != nil {
-			return err
+			return false, 0, err
 		}
 
-		if _, err := tx.AppendEvent(ctx, &store.EventRow{
+		seq, err := tx.AppendEvent(ctx, &store.EventRow{
 			RunID:         run.RunID,
 			TS:            nowStr,
 			ActorType:     "system",
@@ -1679,17 +1769,25 @@ func (s *Service) sweepExpiredLeases(ctx context.Context, tx *store.Tx, run *sto
 				"new_node_status":   n.Status,
 				"retries_exhausted": !requeued,
 			}),
-		}); err != nil {
-			return err
+		})
+		if err != nil {
+			return false, 0, err
+		}
+		if seq > maxSeq {
+			maxSeq = seq
 		}
 		swept = true
 	}
 
 	if swept {
-		_, _, err = s.advanceGraph(ctx, tx, run, now)
-		return err
+		if _, _, err := s.advanceGraph(ctx, tx, run, now); err != nil {
+			return false, 0, err
+		}
+		if latest, lErr := tx.LatestEventSeq(ctx, run.RunID); lErr == nil && latest > maxSeq {
+			maxSeq = latest
+		}
 	}
-	return nil
+	return swept, maxSeq, nil
 }
 
 // advanceGraph evaluates node readiness, conditional pruning, automatic gate opening,
@@ -1892,6 +1990,8 @@ func (s *Service) advanceGraph(ctx context.Context, tx *store.Tx, run *store.Run
 
 	var newRunStatus string
 	switch {
+	case run.Status == "paused":
+		newRunStatus = "paused"
 	case len(openGates) > 0:
 		newRunStatus = "waiting_gate"
 	case hasInProgress || hasReady:

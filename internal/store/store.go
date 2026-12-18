@@ -1071,6 +1071,39 @@ ORDER BY event_seq DESC, created_at DESC LIMIT 1`, runID, targetSeq).Scan(
 	return &c, nil
 }
 
+// ListCheckpoints returns all checkpoints for a run ordered by event_seq ascending.
+func (t *Tx) ListCheckpoints(ctx context.Context, runID string) ([]CheckpointRow, error) {
+	rows, err := t.query(ctx, `
+SELECT checkpoint_id, run_id, event_seq, label, reason, snapshot_json, created_at
+FROM checkpoints WHERE run_id = ?
+ORDER BY event_seq ASC, created_at ASC, checkpoint_id ASC`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []CheckpointRow
+	for rows.Next() {
+		var c CheckpointRow
+		if err := rows.Scan(
+			&c.CheckpointID, &c.RunID, &c.EventSeq, &c.Label, &c.Reason, &c.SnapshotJSON, &c.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// HasInProgressNodes reports whether any run currently has an in_progress node.
+func (t *Tx) HasInProgressNodes(ctx context.Context) (bool, error) {
+	var count int
+	if err := t.queryRow(ctx, `SELECT COUNT(1) FROM nodes WHERE status = 'in_progress'`).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
 // DecodeSnapshot parses a checkpoint's snapshot_json payload.
 func DecodeSnapshot(c *CheckpointRow) (*CheckpointSnapshot, error) {
 	var snap CheckpointSnapshot
