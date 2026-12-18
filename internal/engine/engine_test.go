@@ -1046,3 +1046,190 @@ func TestConditionalBranchPruningJoinGateRevisionPatchAndEventsPagination(t *tes
 		}
 	}
 }
+
+func TestLockedTopologyPreventsMutationsAndPreservesAcrossRollback(t *testing.T) {
+	svc, _ := newTestService(t, Options{AllowLocalValidators: true})
+	ctx := context.Background()
+
+	workDir := t.TempDir()
+	sentinelPath := filepath.Join(workDir, "artifact.txt")
+
+	sub, err := svc.GraphSubmit(ctx, GraphSubmitRequest{
+		GraphID:        "locked-upfront",
+		Title:          "Locked Upfront Workflow",
+		LockedTopology: true,
+		Nodes: []NodeSpec{
+			{ID: "sg", Kind: "subgraph", Title: "Parser Subgraph", MaxRetries: intPtr(2)},
+			{ID: "impl", ParentNodeID: "sg", Kind: "task", Title: "Implement", MaxRetries: intPtr(4)},
+			{
+				ID:           "verify",
+				ParentNodeID: "sg",
+				Kind:         "verification",
+				Title:        "Verify Code Checks",
+				MaxRetries:   intPtr(4),
+				Validators: []ValidatorSpec{
+					{Name: "sentinel_exists", Kind: "file_exists", Path: sentinelPath},
+					{Name: "sentinel_token", Kind: "file_contains", Path: sentinelPath, Contains: "OK"},
+					{Name: "shell_smoke", Kind: "shell", Command: "echo validator-smoke-ok"},
+				},
+			},
+			{ID: "escalate", Kind: "gate", Title: "Escalation Gate", MaxRetries: intPtr(2)},
+			{ID: "release", Kind: "gate", Title: "Release Sign-Off", MaxRetries: intPtr(2)},
+			{ID: "done", Kind: "task", Title: "Publish", MaxRetries: intPtr(2)},
+		},
+		Edges: []EdgeSpec{
+			{ID: "e_impl_verify", From: "impl", To: "verify", Kind: "depends_on"},
+			{ID: "e_verify_retry", From: "verify", To: "impl", Kind: "on_fail", MaxTraversals: intPtr(2)},
+			{ID: "e_verify_escalate", From: "verify", To: "escalate", Kind: "on_fail", Condition: "edge.budget_exhausted == true"},
+			{ID: "e_verify_release", From: "verify", To: "release", Kind: "on_pass"},
+			{ID: "e_release_done", From: "release", To: "done", Kind: "on_pass"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("GraphSubmit: %v", err)
+	}
+	if !sub.LockedTopology {
+		t.Fatalf("GraphSubmitResponse.LockedTopology = false, want true")
+	}
+
+	status, err := svc.GraphStatus(ctx, GraphStatusRequest{RunID: sub.RunID})
+	if err != nil {
+		t.Fatalf("GraphStatus: %v", err)
+	}
+	if !status.LockedTopology {
+		t.Fatalf("GraphStatusResponse.LockedTopology = false, want true")
+	}
+	runs, err := svc.ListRuns(ctx)
+	if err != nil || len(runs) != 1 || !runs[0].LockedTopology {
+		t.Fatalf("ListRuns LockedTopology = %+v (%v)", runs, err)
+	}
+
+	// GraphExpand and GraphPatch MUST be rejected with ERR_TOPOLOGY_LOCKED without advancing revision.
+	_, expandErr := svc.GraphExpand(ctx, GraphExpandRequest{
+		RunID:        sub.RunID,
+		ParentNodeID: "sg",
+		Nodes:        []NodeSpec{{ID: "sg.extra", Kind: "task", Title: "Extra"}},
+		Edges:        []EdgeSpec{{From: "sg.extra", To: "release", Kind: "depends_on"}},
+	})
+	assertErrorCode(t, expandErr, ErrTopologyLocked)
+
+	for _, op := range []PatchOperation{
+		{Op: "add_node", Payload: json.RawMessage(`{"id":"rogue","kind":"task","title":"Rogue"}`)},
+		{Op: "update_node", Payload: json.RawMessage(`{"id":"verify","validators":[]}`)},
+		{Op: "remove_edge", Payload: json.RawMessage(`{"edge_id":"e_verify_retry"}`)},
+	} {
+		_, patchErr := svc.GraphPatch(ctx, GraphPatchRequest{
+			RunID:      sub.RunID,
+			Operations: []PatchOperation{op},
+		})
+		assertErrorCode(t, patchErr, ErrTopologyLocked)
+	}
+
+	statusAfterDenied, err := svc.GraphStatus(ctx, GraphStatusRequest{RunID: sub.RunID})
+	if err != nil {
+		t.Fatalf("GraphStatus after denied mutations: %v", err)
+	}
+	if statusAfterDenied.Revision != status.Revision {
+		t.Fatalf("revision mutated after locked denial: got %d, want %d", statusAfterDenied.Revision, status.Revision)
+	}
+
+	// Execute impl -> verify: missing artifact triggers validator_failed -> on_fail back-edge!
+	cImpl1, err := svc.NodeClaim(ctx, NodeClaimRequest{RunID: sub.RunID, NodeID: "impl", AgentID: "w1"})
+	if err != nil {
+		t.Fatalf("NodeClaim(impl attempt 1): %v", err)
+	}
+	if _, err := svc.NodeComplete(ctx, NodeCompleteRequest{RunID: sub.RunID, NodeID: "impl", LeaseID: cImpl1.LeaseID}); err != nil {
+		t.Fatalf("NodeComplete(impl attempt 1): %v", err)
+	}
+
+	cVerify1, err := svc.NodeClaim(ctx, NodeClaimRequest{RunID: sub.RunID, NodeID: "verify", AgentID: "w1"})
+	if err != nil {
+		t.Fatalf("NodeClaim(verify attempt 1): %v", err)
+	}
+	compV1, err := svc.NodeComplete(ctx, NodeCompleteRequest{RunID: sub.RunID, NodeID: "verify", LeaseID: cVerify1.LeaseID})
+	if err != nil {
+		t.Fatalf("NodeComplete(verify attempt 1): %v", err)
+	}
+	if compV1.Status != "pending" || compV1.ValidatorsPassed == nil || *compV1.ValidatorsPassed {
+		t.Fatalf("expected failed validators resetting verify to pending on attempt 1, got %+v", compV1)
+	}
+	if compV1.CycleTriggered == nil || compV1.CycleTriggered.TargetNode != "impl" {
+		t.Fatalf("expected on_fail back-edge to reopen impl, got %+v", compV1)
+	}
+
+	// Save a manual checkpoint before attempt 2.
+	chk, err := svc.GraphCheckpoint(ctx, GraphCheckpointRequest{RunID: sub.RunID, Label: "before-fix"})
+	if err != nil {
+		t.Fatalf("GraphCheckpoint: %v", err)
+	}
+
+	// Create valid sentinel file and complete attempt 2 -> verify passes -> opens release gate.
+	if err := os.WriteFile(sentinelPath, []byte("status=OK\n"), 0o600); err != nil {
+		t.Fatalf("write sentinel: %v", err)
+	}
+	cImpl2, err := svc.NodeClaim(ctx, NodeClaimRequest{RunID: sub.RunID, NodeID: "impl", AgentID: "w1"})
+	if err != nil {
+		t.Fatalf("NodeClaim(impl attempt 2): %v", err)
+	}
+	if _, err := svc.NodeComplete(ctx, NodeCompleteRequest{RunID: sub.RunID, NodeID: "impl", LeaseID: cImpl2.LeaseID}); err != nil {
+		t.Fatalf("NodeComplete(impl attempt 2): %v", err)
+	}
+	cVerify2, err := svc.NodeClaim(ctx, NodeClaimRequest{RunID: sub.RunID, NodeID: "verify", AgentID: "w1"})
+	if err != nil {
+		t.Fatalf("NodeClaim(verify attempt 2): %v", err)
+	}
+	compV2, err := svc.NodeComplete(ctx, NodeCompleteRequest{RunID: sub.RunID, NodeID: "verify", LeaseID: cVerify2.LeaseID})
+	if err != nil {
+		t.Fatalf("NodeComplete(verify attempt 2): %v", err)
+	}
+	if compV2.Status != "passed" || compV2.ValidatorsPassed == nil || !*compV2.ValidatorsPassed {
+		t.Fatalf("expected verify validators to pass on attempt 2, got %+v", compV2)
+	}
+	if compV2.RunStatus != "waiting_gate" || len(compV2.NewlyOpenedGates) != 1 {
+		t.Fatalf("expected release gate to open, got %+v", compV2)
+	}
+
+	// Operator controls (pause/resume/gate_resolve/override) still operate on locked runs.
+	pausedSt, err := svc.SetRunPaused(ctx, SetRunPausedRequest{RunID: sub.RunID, Paused: true, Actor: "human"})
+	if err != nil || pausedSt.Status != "paused" || !pausedSt.LockedTopology {
+		t.Fatalf("SetRunPaused(true) = %+v (%v)", pausedSt, err)
+	}
+	resumedSt, err := svc.SetRunPaused(ctx, SetRunPausedRequest{RunID: sub.RunID, Paused: false, Actor: "human"})
+	if err != nil || resumedSt.Status != "waiting_gate" || !resumedSt.LockedTopology {
+		t.Fatalf("SetRunPaused(false) = %+v (%v)", resumedSt, err)
+	}
+	if _, err := svc.OverrideNode(ctx, OverrideNodeRequest{RunID: sub.RunID, NodeID: "verify", Action: "bump_budget", ExtraBudget: 1}); err != nil {
+		t.Fatalf("OverrideNode(bump_budget): %v", err)
+	}
+	if _, err := svc.GateResolve(ctx, GateResolveRequest{
+		RunID:      sub.RunID,
+		GateID:     compV2.NewlyOpenedGates[0],
+		Decision:   "approved",
+		ResolvedBy: "human",
+	}); err != nil {
+		t.Fatalf("GateResolve(approved): %v", err)
+	}
+
+	// Rollback in_place and fork MUST preserve LockedTopology=true (cannot escape lock via fork).
+	if _, err := svc.GraphRollback(ctx, GraphRollbackRequest{RunID: sub.RunID, CheckpointID: chk.CheckpointID, Mode: "in_place"}); err != nil {
+		t.Fatalf("GraphRollback(in_place): %v", err)
+	}
+	inPlaceSt, err := svc.GraphStatus(ctx, GraphStatusRequest{RunID: sub.RunID})
+	if err != nil || !inPlaceSt.LockedTopology {
+		t.Fatalf("GraphStatus after in_place rollback = %+v (%v)", inPlaceSt, err)
+	}
+
+	forkRB, err := svc.GraphRollback(ctx, GraphRollbackRequest{RunID: sub.RunID, CheckpointID: chk.CheckpointID, Mode: "fork"})
+	if err != nil {
+		t.Fatalf("GraphRollback(fork): %v", err)
+	}
+	forkSt, err := svc.GraphStatus(ctx, GraphStatusRequest{RunID: forkRB.RestoredRunID})
+	if err != nil || !forkSt.LockedTopology {
+		t.Fatalf("GraphStatus on forked run = %+v (%v)", forkSt, err)
+	}
+	_, forkPatchErr := svc.GraphPatch(ctx, GraphPatchRequest{
+		RunID:      forkRB.RestoredRunID,
+		Operations: []PatchOperation{{Op: "add_node", Payload: json.RawMessage(`{"id":"escape","kind":"task","title":"Escape"}`)}},
+	})
+	assertErrorCode(t, forkPatchErr, ErrTopologyLocked)
+}

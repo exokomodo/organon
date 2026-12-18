@@ -107,12 +107,24 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 			return nil
 		}
 
-		if _, err := tx.exec(ctx, migrationV1); err != nil {
-			return fmt.Errorf("apply migration v1: %w", err)
+		nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+		if current < 1 {
+			if _, err := tx.exec(ctx, migrationV1); err != nil {
+				return fmt.Errorf("apply migration v1: %w", err)
+			}
+			if _, err := tx.exec(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+				1, nowStr); err != nil {
+				return fmt.Errorf("record migration v1: %w", err)
+			}
 		}
-		if _, err := tx.exec(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
-			schemaVersion, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-			return fmt.Errorf("record migration v1: %w", err)
+		if current < 2 {
+			if _, err := tx.exec(ctx, migrationV2); err != nil {
+				return fmt.Errorf("apply migration v2: %w", err)
+			}
+			if _, err := tx.exec(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+				2, nowStr); err != nil {
+				return fmt.Errorf("record migration v2: %w", err)
+			}
 		}
 		return nil
 	})
@@ -226,15 +238,19 @@ func (t *Tx) InsertRun(ctx context.Context, r *RunRow) error {
 	if r.StrictState {
 		strict = 1
 	}
+	locked := 0
+	if r.LockedTopology {
+		locked = 1
+	}
 	_, err := t.exec(ctx, `
 INSERT INTO runs (
     run_id, graph_id, title, schema_version, revision, status,
     metadata_json, state_schema_json, state_json, isolation_policy_json,
-    default_cycle_budget, max_total_steps, total_steps, strict_state, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    default_cycle_budget, max_total_steps, total_steps, strict_state, locked_topology, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.RunID, r.GraphID, r.Title, r.SchemaVersion, r.Revision, r.Status,
 		r.MetadataJSON, r.StateSchemaJSON, r.StateJSON, nullStr(r.IsolationPolicyJSON),
-		r.DefaultCycleBudget, r.MaxTotalSteps, r.TotalSteps, strict, r.CreatedAt, r.UpdatedAt,
+		r.DefaultCycleBudget, r.MaxTotalSteps, r.TotalSteps, strict, locked, r.CreatedAt, r.UpdatedAt,
 	)
 	return err
 }
@@ -244,14 +260,15 @@ func (t *Tx) GetRun(ctx context.Context, runID string) (*RunRow, error) {
 	var r RunRow
 	var iso sql.NullString
 	var strict int
+	var locked int
 	err := t.queryRow(ctx, `
 SELECT run_id, graph_id, title, schema_version, revision, status,
        metadata_json, state_schema_json, state_json, isolation_policy_json,
-       default_cycle_budget, max_total_steps, total_steps, strict_state, created_at, updated_at
+       default_cycle_budget, max_total_steps, total_steps, strict_state, locked_topology, created_at, updated_at
 FROM runs WHERE run_id = ?`, runID).Scan(
 		&r.RunID, &r.GraphID, &r.Title, &r.SchemaVersion, &r.Revision, &r.Status,
 		&r.MetadataJSON, &r.StateSchemaJSON, &r.StateJSON, &iso,
-		&r.DefaultCycleBudget, &r.MaxTotalSteps, &r.TotalSteps, &strict, &r.CreatedAt, &r.UpdatedAt,
+		&r.DefaultCycleBudget, &r.MaxTotalSteps, &r.TotalSteps, &strict, &locked, &r.CreatedAt, &r.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("run %q: %w", runID, ErrNotFound)
@@ -261,6 +278,7 @@ FROM runs WHERE run_id = ?`, runID).Scan(
 	}
 	r.IsolationPolicyJSON = fromNullStr(iso)
 	r.StrictState = strict != 0
+	r.LockedTopology = locked != 0
 	return &r, nil
 }
 
@@ -270,15 +288,19 @@ func (t *Tx) UpdateRun(ctx context.Context, r *RunRow) error {
 	if r.StrictState {
 		strict = 1
 	}
+	locked := 0
+	if r.LockedTopology {
+		locked = 1
+	}
 	res, err := t.exec(ctx, `
 UPDATE runs SET
     title = ?, revision = ?, status = ?, metadata_json = ?,
     state_schema_json = ?, state_json = ?, isolation_policy_json = ?,
-    default_cycle_budget = ?, max_total_steps = ?, total_steps = ?, strict_state = ?, updated_at = ?
+    default_cycle_budget = ?, max_total_steps = ?, total_steps = ?, strict_state = ?, locked_topology = ?, updated_at = ?
 WHERE run_id = ?`,
 		r.Title, r.Revision, r.Status, r.MetadataJSON,
 		r.StateSchemaJSON, r.StateJSON, nullStr(r.IsolationPolicyJSON),
-		r.DefaultCycleBudget, r.MaxTotalSteps, r.TotalSteps, strict, r.UpdatedAt, r.RunID,
+		r.DefaultCycleBudget, r.MaxTotalSteps, r.TotalSteps, strict, locked, r.UpdatedAt, r.RunID,
 	)
 	if err != nil {
 		return err
@@ -298,7 +320,7 @@ func (t *Tx) ListRuns(ctx context.Context) ([]RunRow, error) {
 	rows, err := t.query(ctx, `
 SELECT run_id, graph_id, title, schema_version, revision, status,
        metadata_json, state_schema_json, state_json, isolation_policy_json,
-       default_cycle_budget, max_total_steps, total_steps, strict_state, created_at, updated_at
+       default_cycle_budget, max_total_steps, total_steps, strict_state, locked_topology, created_at, updated_at
 FROM runs ORDER BY created_at DESC, run_id DESC`)
 	if err != nil {
 		return nil, err
@@ -310,15 +332,17 @@ FROM runs ORDER BY created_at DESC, run_id DESC`)
 		var r RunRow
 		var iso sql.NullString
 		var strict int
+		var locked int
 		if err := rows.Scan(
 			&r.RunID, &r.GraphID, &r.Title, &r.SchemaVersion, &r.Revision, &r.Status,
 			&r.MetadataJSON, &r.StateSchemaJSON, &r.StateJSON, &iso,
-			&r.DefaultCycleBudget, &r.MaxTotalSteps, &r.TotalSteps, &strict, &r.CreatedAt, &r.UpdatedAt,
+			&r.DefaultCycleBudget, &r.MaxTotalSteps, &r.TotalSteps, &strict, &locked, &r.CreatedAt, &r.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
 		r.IsolationPolicyJSON = fromNullStr(iso)
 		r.StrictState = strict != 0
+		r.LockedTopology = locked != 0
 		out = append(out, r)
 	}
 	return out, rows.Err()

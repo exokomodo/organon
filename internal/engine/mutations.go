@@ -38,6 +38,12 @@ func (s *Service) GraphExpand(ctx context.Context, req GraphExpandRequest) (*Gra
 		if err != nil {
 			return mapStoreNotFound(err)
 		}
+		if run.LockedTopology {
+			return NewError(ErrTopologyLocked, fmt.Sprintf("run %q has locked_topology enabled; graph_expand is not permitted", run.RunID), map[string]any{
+				"run_id":    run.RunID,
+				"operation": "graph_expand",
+			})
+		}
 		if req.ExpectedRevision != nil && *req.ExpectedRevision != run.Revision {
 			return NewError(ErrRevisionConflict, fmt.Sprintf("expected revision %d, actual %d", *req.ExpectedRevision, run.Revision), map[string]any{
 				"expected_revision": *req.ExpectedRevision,
@@ -235,6 +241,12 @@ func (s *Service) GraphPatch(ctx context.Context, req GraphPatchRequest) (*Graph
 		run, err := tx.GetRun(ctx, req.RunID)
 		if err != nil {
 			return mapStoreNotFound(err)
+		}
+		if run.LockedTopology {
+			return NewError(ErrTopologyLocked, fmt.Sprintf("run %q has locked_topology enabled; graph_patch is not permitted", run.RunID), map[string]any{
+				"run_id":    run.RunID,
+				"operation": "graph_patch",
+			})
 		}
 		if req.ExpectedRevision != nil && *req.ExpectedRevision != run.Revision {
 			return NewError(ErrRevisionConflict, fmt.Sprintf("expected revision %d, actual %d", *req.ExpectedRevision, run.Revision), map[string]any{

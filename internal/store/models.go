@@ -16,6 +16,7 @@ type RunRow struct {
 	MaxTotalSteps       int     `json:"max_total_steps"`
 	TotalSteps          int     `json:"total_steps"`
 	StrictState         bool    `json:"strict_state"`
+	LockedTopology      bool    `json:"locked_topology"`
 	CreatedAt           string  `json:"created_at"`
 	UpdatedAt           string  `json:"updated_at"`
 }

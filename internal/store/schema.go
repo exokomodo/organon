@@ -1,7 +1,7 @@
 // Package store provides SQLite WAL persistence, migrations, atomic transactions, and snapshots for Organon.
 package store
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 const migrationV1 = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -167,4 +167,8 @@ CREATE INDEX IF NOT EXISTS idx_edges_run_from   ON edges(run_id, from_node);
 CREATE INDEX IF NOT EXISTS idx_edges_run_to     ON edges(run_id, to_node);
 CREATE INDEX IF NOT EXISTS idx_events_run_seq   ON events(run_id, seq);
 CREATE INDEX IF NOT EXISTS idx_artifacts_node   ON artifacts(run_id, node_id);
+`
+
+const migrationV2 = `
+ALTER TABLE runs ADD COLUMN locked_topology INTEGER NOT NULL DEFAULT 0;
 `

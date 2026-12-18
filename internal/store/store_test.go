@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -148,5 +149,116 @@ func TestOpenCreatesDirWALAndSnapshots(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("verify reopened DB: %v", err)
+	}
+}
+
+func TestLockedTopologyPersistenceAndV1ToV2Migration(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+	// Part 1: New DB persists LockedTopology=true across RunRow CRUD, ListRuns, and CheckpointSnapshot.
+	freshPath := filepath.Join(t.TempDir(), "fresh.db")
+	st, err := Open(freshPath)
+	if err != nil {
+		t.Fatalf("Open(fresh): %v", err)
+	}
+	err = st.WithTx(ctx, func(tx *Tx) error {
+		if err := tx.InsertRun(ctx, &RunRow{
+			RunID:              "run_locked",
+			GraphID:            "g_locked",
+			Title:              "Locked Run",
+			SchemaVersion:      1,
+			Revision:           1,
+			Status:             "running",
+			MetadataJSON:       "{}",
+			StateSchemaJSON:    "{}",
+			StateJSON:          "{}",
+			DefaultCycleBudget: 3,
+			MaxTotalSteps:      100,
+			StrictState:        true,
+			LockedTopology:     true,
+			CreatedAt:          now,
+			UpdatedAt:          now,
+		}); err != nil {
+			return err
+		}
+		got, err := tx.GetRun(ctx, "run_locked")
+		if err != nil {
+			return err
+		}
+		if !got.LockedTopology {
+			t.Fatalf("GetRun.LockedTopology = false, want true")
+		}
+		runs, err := tx.ListRuns(ctx)
+		if err != nil {
+			return err
+		}
+		if len(runs) != 1 || !runs[0].LockedTopology {
+			t.Fatalf("ListRuns LockedTopology mismatch: %+v", runs)
+		}
+		chk, err := tx.SaveCheckpoint(ctx, "chk_locked", "run_locked", "init", "auto", now)
+		if err != nil {
+			return err
+		}
+		snap, err := DecodeSnapshot(chk)
+		if err != nil {
+			return err
+		}
+		if !snap.Run.LockedTopology {
+			t.Fatalf("DecodeSnapshot.Run.LockedTopology = false, want true")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WithTx fresh: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close fresh: %v", err)
+	}
+
+	// Part 2: Legacy v1 SQLite database (no locked_topology column) upgrades cleanly to v2.
+	legacyPath := filepath.Join(t.TempDir(), "legacy_v1.db")
+	rawDB, err := sql.Open("sqlite", buildDSN(legacyPath, false))
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+`+migrationV1+`
+INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?);
+INSERT INTO runs (run_id, graph_id, title, schema_version, revision, status, metadata_json, state_schema_json, state_json, default_cycle_budget, max_total_steps, total_steps, strict_state, created_at, updated_at)
+VALUES ('run_legacy', 'g_legacy', 'Legacy V1 Run', 1, 1, 'running', '{}', '{}', '{}', 3, 500, 0, 1, ?, ?);
+`, now, now, now); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy v1 schema: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	migrated, err := Open(legacyPath)
+	if err != nil {
+		t.Fatalf("Open(legacy_v1): %v", err)
+	}
+	defer func() { _ = migrated.Close() }()
+
+	if err := migrated.WithTx(ctx, func(tx *Tx) error {
+		var ver int
+		if err := tx.queryRow(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&ver); err != nil {
+			return err
+		}
+		if ver != 2 {
+			t.Fatalf("schema version = %d, want 2", ver)
+		}
+		got, err := tx.GetRun(ctx, "run_legacy")
+		if err != nil {
+			return err
+		}
+		if got.LockedTopology {
+			t.Fatalf("legacy row LockedTopology = true, want false default")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify migrated legacy DB: %v", err)
 	}
 }

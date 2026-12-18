@@ -223,6 +223,7 @@ func (s *Service) GraphSubmit(ctx context.Context, req GraphSubmitRequest) (*Gra
 			MaxTotalSteps:       maxSteps,
 			TotalSteps:          0,
 			StrictState:         strictState,
+			LockedTopology:      req.LockedTopology,
 			CreatedAt:           nowStr,
 			UpdatedAt:           nowStr,
 		}
@@ -247,7 +248,7 @@ func (s *Service) GraphSubmit(ctx context.Context, req GraphSubmitRequest) (*Gra
 			ActorID:       "organon",
 			EventType:     "run.created",
 			GraphRevision: run.Revision,
-			PayloadJSON:   mustMarshalJSON(map[string]any{"graph_id": req.GraphID, "title": req.Title, "node_count": len(nodeRows), "edge_count": len(edgeRows)}),
+			PayloadJSON:   mustMarshalJSON(map[string]any{"graph_id": req.GraphID, "title": req.Title, "node_count": len(nodeRows), "edge_count": len(edgeRows), "locked_topology": req.LockedTopology}),
 		}); err != nil {
 			return err
 		}
@@ -272,6 +273,7 @@ func (s *Service) GraphSubmit(ctx context.Context, req GraphSubmitRequest) (*Gra
 			GraphID:        run.GraphID,
 			Revision:       run.Revision,
 			Status:         run.Status,
+			LockedTopology: run.LockedTopology,
 			ReadyNodes:     readyNodes,
 			OpenedGates:    openedGates,
 			CyclesDetected: valRes.cyclesDetected,
@@ -374,17 +376,18 @@ func (s *Service) buildGraphStatusInTx(
 	}
 
 	out := &GraphStatusResponse{
-		RunID:         run.RunID,
-		GraphID:       run.GraphID,
-		Title:         run.Title,
-		Status:        run.Status,
-		Revision:      run.Revision,
-		TotalSteps:    run.TotalSteps,
-		MaxTotalSteps: run.MaxTotalSteps,
-		Counts:        counts,
-		OpenGates:     gateViews,
-		ActiveCycles:  activeCycles,
-		VisualizerURL: s.visualizerURL(run.RunID, ""),
+		RunID:          run.RunID,
+		GraphID:        run.GraphID,
+		Title:          run.Title,
+		Status:         run.Status,
+		Revision:       run.Revision,
+		TotalSteps:     run.TotalSteps,
+		MaxTotalSteps:  run.MaxTotalSteps,
+		Counts:         counts,
+		LockedTopology: run.LockedTopology,
+		OpenGates:      gateViews,
+		ActiveCycles:   activeCycles,
+		VisualizerURL:  s.visualizerURL(run.RunID, ""),
 	}
 
 	if includeState {

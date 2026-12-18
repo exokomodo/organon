@@ -33,6 +33,8 @@ import type {
   NodeView,
   RunStateView,
   RunSummaryView,
+  ValidatorResult,
+  ValidatorSpec,
 } from "./types.ts";
 
 type DrawerTab = "node" | "gate" | "state" | "timeline";
@@ -747,6 +749,7 @@ class OrganonApp {
         </select>
         ${status ? `<span class="pill ${runStatusPillClass(status.status)}"><span class="pill-dot"></span>${esc(status.status)}</span>` : ""}
         ${status ? `<span class="pill pill-slate mono">rev ${status.revision}</span>` : ""}
+        ${status?.locked_topology ? `<span class="pill pill-amber mono" title="Topology locked: graph_expand and graph_patch are forbidden">🔒 Locked</span>` : ""}
       </div>
 
       <div class="topbar-right">
@@ -1598,6 +1601,8 @@ class OrganonApp {
       latestResults,
       failingCriteria,
     );
+    const validatorResults = extractValidatorResults(attempts, failureContext);
+    const validatorRows = buildValidatorRows(node.validators ?? [], validatorResults);
 
     const canRetry = node.status === "failed" || node.status === "blocked";
     const canRelease = node.status === "in_progress";
@@ -1674,6 +1679,38 @@ class OrganonApp {
         <div class="section-card" style="border-color:var(--crimson-stroke);">
           <h3 class="section-title" style="color:var(--crimson-text);">Failure Diagnostics / Back-Edge Context</h3>
           <pre class="code-block">${esc(JSON.stringify(failureContext, null, 2))}</pre>
+        </div>
+      `
+          : ""
+      }
+
+      ${
+        validatorRows.length > 0
+          ? `
+        <div class="section-card">
+          <h3 class="section-title">Code-Check Validators (${validatorRows.length})</h3>
+          <ul class="criteria-list">
+            ${validatorRows
+              .map(
+                (v) => `
+              <li class="criteria-item">
+                <span class="pill ${v.state === "passed" ? "pill-emerald" : v.state === "failed" ? "pill-crimson" : "pill-slate"}">
+                  ${v.state === "passed" ? "✓ PASS" : v.state === "failed" ? "✕ FAIL" : "○ PENDING"}
+                </span>
+                <div style="min-width:0;flex:1;">
+                  <div>
+                    <span class="mono" style="font-weight:600;">${esc(v.name)}</span>
+                    <span class="pill pill-slate mono" style="margin-left:6px;">${esc(v.kind)}</span>
+                    ${v.durationMS !== undefined ? `<span class="mono" style="font-size:11px;color:var(--text-muted);margin-left:6px;">${v.durationMS}ms</span>` : ""}
+                  </div>
+                  ${v.target ? `<div class="mono" style="font-size:11px;color:var(--text-secondary);margin-top:2px;word-break:break-all;">${esc(v.target)}</div>` : ""}
+                  ${v.detail ? `<div class="mono" style="font-size:11px;color:var(--crimson-text);margin-top:2px;word-break:break-word;">${esc(v.detail)}</div>` : ""}
+                </div>
+              </li>
+            `,
+              )
+              .join("")}
+          </ul>
         </div>
       `
           : ""
@@ -2604,6 +2641,88 @@ function renderJsonTree(value: unknown, depth = 0): string {
     `;
   }
   return `<span class="mono">${esc(String(value))}</span>`;
+}
+
+function extractValidatorResults(
+  attempts: NodeDetailView["attempts"],
+  failureContext?: Record<string, unknown>,
+): ValidatorResult[] {
+  const fromDiag = (obj?: Record<string, unknown>): ValidatorResult[] | null => {
+    if (!obj) {
+      return null;
+    }
+    if (Array.isArray(obj.validator_results)) {
+      return obj.validator_results as ValidatorResult[];
+    }
+    const nested = obj.diagnostics as Record<string, unknown> | undefined;
+    if (nested && Array.isArray(nested.validator_results)) {
+      return nested.validator_results as ValidatorResult[];
+    }
+    return null;
+  };
+  for (let i = attempts.length - 1; i >= 0; i--) {
+    const found = fromDiag(attempts[i].diagnostics);
+    if (found) {
+      return found;
+    }
+  }
+  return fromDiag(failureContext) ?? [];
+}
+
+function formatValidatorTarget(spec?: ValidatorSpec): string {
+  if (!spec) {
+    return "";
+  }
+  if (spec.kind === "command") {
+    return [spec.command ?? "", ...(spec.args ?? [])].filter(Boolean).join(" ");
+  }
+  if (spec.kind === "shell") {
+    return spec.command ?? "";
+  }
+  if (spec.kind === "file_contains") {
+    return spec.path ? `${spec.path} (contains ${JSON.stringify(spec.contains ?? "")})` : "";
+  }
+  if (spec.kind === "file_exists") {
+    return spec.path ?? "";
+  }
+  return spec.command ?? spec.path ?? "";
+}
+
+function buildValidatorRows(
+  declared: ValidatorSpec[],
+  results: ValidatorResult[],
+): Array<{
+  name: string;
+  kind: string;
+  state: "passed" | "failed" | "pending";
+  target: string;
+  durationMS?: number;
+  detail?: string;
+}> {
+  const byName = new Map<string, ValidatorResult>();
+  for (const r of results) {
+    byName.set(r.name, r);
+  }
+  return declared.map((spec, idx) => {
+    const name = spec.name || `validator_${idx + 1}`;
+    const res = byName.get(name);
+    const kind = spec.kind || res?.kind || "shell";
+    const target = formatValidatorTarget(spec);
+    if (!res) {
+      return { name, kind, state: "pending", target };
+    }
+    const detail = !res.passed
+      ? [res.error, res.stderr?.trim()].filter(Boolean).join(" — ")
+      : undefined;
+    return {
+      name,
+      kind,
+      state: res.passed ? "passed" : "failed",
+      target,
+      durationMS: res.duration_ms,
+      detail: detail ? truncate(detail, 240) : undefined,
+    };
+  });
 }
 
 function extractCriteriaResults(

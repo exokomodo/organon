@@ -22,6 +22,7 @@ const (
 	ErrGateOpen                = "ERR_GATE_OPEN"
 	ErrIsolationViolation      = "ERR_ISOLATION_VIOLATION"
 	ErrCleanRoomTaintViolation = "ERR_CLEAN_ROOM_TAINT_VIOLATION"
+	ErrTopologyLocked          = "ERR_TOPOLOGY_LOCKED"
 )
 
 // ErrorPayload is the structured error body serialized inside ErrorEnvelope.

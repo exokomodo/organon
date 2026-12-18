@@ -158,6 +158,7 @@ type GraphSubmitRequest struct {
 	StateSchema        reducer.Schema   `json:"state_schema,omitempty"`
 	InitialState       map[string]any   `json:"initial_state,omitempty"`
 	StrictState        *bool            `json:"strict_state,omitempty"`
+	LockedTopology     bool             `json:"locked_topology,omitempty"`
 	IsolationPolicy    *IsolationPolicy `json:"isolation_policy,omitempty"`
 	DefaultCycleBudget int              `json:"default_cycle_budget,omitempty"`
 	MaxTotalSteps      int              `json:"max_total_steps,omitempty"`
@@ -172,6 +173,7 @@ type GraphSubmitResponse struct {
 	GraphID        string          `json:"graph_id"`
 	Revision       int             `json:"revision"`
 	Status         string          `json:"status"`
+	LockedTopology bool            `json:"locked_topology,omitempty"`
 	ReadyNodes     []string        `json:"ready_nodes"`
 	OpenedGates    []string        `json:"opened_gates,omitempty"`
 	CyclesDetected []DetectedCycle `json:"cycles_detected"`
@@ -290,20 +292,21 @@ type ActiveCycleView struct {
 
 // GraphStatusResponse is the output payload for graph_status.
 type GraphStatusResponse struct {
-	RunID         string            `json:"run_id"`
-	GraphID       string            `json:"graph_id"`
-	Title         string            `json:"title"`
-	Status        string            `json:"status"`
-	Revision      int               `json:"revision"`
-	TotalSteps    int               `json:"total_steps"`
-	MaxTotalSteps int               `json:"max_total_steps"`
-	Counts        map[string]int    `json:"counts"`
-	OpenGates     []GateView        `json:"open_gates"`
-	ActiveCycles  []ActiveCycleView `json:"active_cycles"`
-	State         map[string]any    `json:"state,omitempty"`
-	Nodes         []NodeView        `json:"nodes,omitempty"`
-	Edges         []EdgeView        `json:"edges,omitempty"`
-	VisualizerURL string            `json:"visualizer_url,omitempty"`
+	RunID          string            `json:"run_id"`
+	GraphID        string            `json:"graph_id"`
+	Title          string            `json:"title"`
+	Status         string            `json:"status"`
+	Revision       int               `json:"revision"`
+	TotalSteps     int               `json:"total_steps"`
+	MaxTotalSteps  int               `json:"max_total_steps"`
+	Counts         map[string]int    `json:"counts"`
+	LockedTopology bool              `json:"locked_topology,omitempty"`
+	OpenGates      []GateView        `json:"open_gates"`
+	ActiveCycles   []ActiveCycleView `json:"active_cycles"`
+	State          map[string]any    `json:"state,omitempty"`
+	Nodes          []NodeView        `json:"nodes,omitempty"`
+	Edges          []EdgeView        `json:"edges,omitempty"`
+	VisualizerURL  string            `json:"visualizer_url,omitempty"`
 }
 
 // --- 4. graph_next_work ---
@@ -600,18 +603,19 @@ type GraphEventsResponse struct {
 
 // RunSummaryView summarizes a single run in ListRuns.
 type RunSummaryView struct {
-	RunID         string         `json:"run_id"`
-	GraphID       string         `json:"graph_id"`
-	Title         string         `json:"title"`
-	Status        string         `json:"status"`
-	Revision      int            `json:"revision"`
-	TotalSteps    int            `json:"total_steps"`
-	MaxTotalSteps int            `json:"max_total_steps"`
-	Counts        map[string]int `json:"counts"`
-	OpenGateCount int            `json:"open_gate_count"`
-	CreatedAt     string         `json:"created_at"`
-	UpdatedAt     string         `json:"updated_at"`
-	VisualizerURL string         `json:"visualizer_url,omitempty"`
+	RunID          string         `json:"run_id"`
+	GraphID        string         `json:"graph_id"`
+	Title          string         `json:"title"`
+	Status         string         `json:"status"`
+	Revision       int            `json:"revision"`
+	TotalSteps     int            `json:"total_steps"`
+	MaxTotalSteps  int            `json:"max_total_steps"`
+	Counts         map[string]int `json:"counts"`
+	LockedTopology bool           `json:"locked_topology,omitempty"`
+	OpenGateCount  int            `json:"open_gate_count"`
+	CreatedAt      string         `json:"created_at"`
+	UpdatedAt      string         `json:"updated_at"`
+	VisualizerURL  string         `json:"visualizer_url,omitempty"`
 }
 
 // NodeAttemptView is the JSON representation of a historical node execution attempt.

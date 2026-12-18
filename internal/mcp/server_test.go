@@ -809,6 +809,56 @@ func TestMCPIsolationPolicyTaintAndStateRedaction(t *testing.T) {
 	}
 }
 
+func TestMCPToolSchemasExposeLockedTopologyAndValidatorsAndEnforceLock(t *testing.T) {
+	srv, _ := newTestMCPServer(t, nil)
+	session := connectStdioClient(t, srv)
+
+	toolsResp, err := session.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	var submitTool *sdkmcp.Tool
+	for _, tool := range toolsResp.Tools {
+		if tool.Name == "graph_submit" {
+			submitTool = tool
+			break
+		}
+	}
+	if submitTool == nil {
+		t.Fatalf("graph_submit not found in tools/list")
+	}
+	schemaBytes, err := json.Marshal(submitTool.InputSchema)
+	if err != nil {
+		t.Fatalf("marshal InputSchema: %v", err)
+	}
+	schemaStr := string(schemaBytes)
+	for _, token := range []string{"locked_topology", "validators", "file_contains", "timeout_seconds"} {
+		if !strings.Contains(schemaStr, token) {
+			t.Fatalf("graph_submit InputSchema missing %q: %s", token, schemaStr)
+		}
+	}
+
+	sub := callToolJSON[engine.GraphSubmitResponse](t, session, "graph_submit", map[string]any{
+		"graph_id":        "mcp-locked",
+		"title":           "MCP Locked Topology",
+		"locked_topology": true,
+		"nodes": []map[string]any{
+			{"id": "t1", "kind": "task", "title": "Task 1"},
+		},
+		"edges": []map[string]any{},
+	})
+	if !sub.LockedTopology {
+		t.Fatalf("LockedTopology = false, want true")
+	}
+
+	callToolExpectError(t, session, "graph_patch", map[string]any{
+		"run_id": sub.RunID,
+		"operations": []map[string]any{
+			{"op": "add_node", "payload": map[string]any{"id": "t2", "kind": "task", "title": "T2"}},
+		},
+	}, engine.ErrTopologyLocked)
+}
+
 func jsonNumber(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)

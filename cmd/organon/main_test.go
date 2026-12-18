@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -381,5 +382,87 @@ func TestDoctorAndCLIWithLiveHub(t *testing.T) {
 	}
 	if !strings.HasPrefix(sub.VisualizerURL, srv.Info().BaseURL+"/runs/") || !strings.Contains(sub.VisualizerURL, "token="+srv.Info().Token) {
 		t.Fatalf("expected tokenized visualizer_url from live hub, got %q", sub.VisualizerURL)
+	}
+}
+
+func TestCLIFileFlagWithLockedTopologyAndValidators(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "state.db")
+	graphFile := filepath.Join(tmpDir, "workflow.json")
+	markerFile := filepath.Join(tmpDir, "ok.txt")
+	if err := os.WriteFile(markerFile, []byte("ok\n"), 0o600); err != nil {
+		t.Fatalf("write marker: %v", err)
+	}
+
+	rawGraph, err := json.Marshal(map[string]any{
+		"graph_id":        "cli-file-locked",
+		"title":           "CLI File Locked Workflow",
+		"locked_topology": true,
+		"nodes": []map[string]any{
+			{
+				"id":    "check",
+				"kind":  "verification",
+				"title": "Check Marker",
+				"validators": []map[string]any{
+					{"name": "marker_exists", "kind": "file_exists", "path": markerFile},
+				},
+			},
+		},
+		"edges": []map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("marshal graph: %v", err)
+	}
+	if err := os.WriteFile(graphFile, rawGraph, 0o600); err != nil {
+		t.Fatalf("write graphFile: %v", err)
+	}
+
+	// Conflicting --json and --file/-f returns exit code 2.
+	var conflictOut, conflictErr bytes.Buffer
+	if code := run([]string{"cli", "graph_submit", "--db", dbPath, "--json", "{}", "--file", graphFile}, &conflictOut, &conflictErr); code != 2 {
+		t.Fatalf("conflict exit = %d, want 2 (stderr=%s)", code, conflictErr.String())
+	}
+
+	// Missing file returns canonical ERR_INVALID_SCHEMA JSON envelope + exit 1.
+	var missOut, missErr bytes.Buffer
+	if code := run([]string{"cli", "graph_submit", "--db", dbPath, "-f", filepath.Join(tmpDir, "missing.json")}, &missOut, &missErr); code != 1 {
+		t.Fatalf("missing file exit = %d, want 1", code)
+	}
+	var missEnv engine.ErrorEnvelope
+	if err := json.Unmarshal(missOut.Bytes(), &missEnv); err != nil || missEnv.Error.Code != engine.ErrInvalidSchema {
+		t.Fatalf("missing file error = %s (%v)", missOut.String(), err)
+	}
+
+	// --file submits locked workflow cleanly.
+	var subOut, subErr bytes.Buffer
+	if code := run([]string{"cli", "graph_submit", "--db", dbPath, "--file", graphFile}, &subOut, &subErr); code != 0 {
+		t.Fatalf("--file submit exit = %d stdout=%s stderr=%s", code, subOut.String(), subErr.String())
+	}
+	var subResp engine.GraphSubmitResponse
+	if err := json.Unmarshal(subOut.Bytes(), &subResp); err != nil {
+		t.Fatalf("decode submitResp: %v", err)
+	}
+	if !subResp.LockedTopology {
+		t.Fatalf("LockedTopology = false, want true")
+	}
+
+	// Subsequent graph_patch via -f must be rejected with ERR_TOPOLOGY_LOCKED.
+	patchFile := filepath.Join(tmpDir, "patch.json")
+	rawPatch, _ := json.Marshal(map[string]any{
+		"run_id": subResp.RunID,
+		"operations": []map[string]any{
+			{"op": "add_node", "payload": map[string]any{"id": "extra", "kind": "task", "title": "Extra"}},
+		},
+	})
+	if err := os.WriteFile(patchFile, rawPatch, 0o600); err != nil {
+		t.Fatalf("write patchFile: %v", err)
+	}
+	var patchOut, patchErr bytes.Buffer
+	if code := run([]string{"cli", "-f", patchFile, "--db", dbPath, "graph_patch"}, &patchOut, &patchErr); code != 1 {
+		t.Fatalf("locked graph_patch exit = %d, want 1 (stdout=%s stderr=%s)", code, patchOut.String(), patchErr.String())
+	}
+	var patchEnv engine.ErrorEnvelope
+	if err := json.Unmarshal(patchOut.Bytes(), &patchEnv); err != nil || patchEnv.Error.Code != engine.ErrTopologyLocked {
+		t.Fatalf("locked graph_patch envelope = %s (%v)", patchOut.String(), err)
 	}
 }

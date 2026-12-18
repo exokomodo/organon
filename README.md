@@ -88,7 +88,18 @@ organon cli graph_next_work --json '{"run_id":"<run_id>"}'
 organon cli graph_status --json '{"run_id":"<run_id>"}'
 ```
 
-Or pipe payloads via `stdin` when `--json` is omitted. Run `organon cli --help` to list all 15 tools.
+Or pipe payloads via `stdin` or pass `--file <path>` (`-f <path>`) cleanly from disk. Run `organon cli --help` to list all 15 tools.
+
+## Upfront Locked Graphs & Code-Check Validators
+
+Pre-author a deterministic workflow JSON with `"locked_topology": true` (forbidding agent `graph_expand` and `graph_patch` via `ERR_TOPOLOGY_LOCKED`) and per-node `"validators"` (`shell`, `command`, `file_exists`, `file_contains`):
+
+```sh
+organon hub ensure --allow-local-validators --json
+organon cli graph_submit --file ./workflow.json
+```
+
+When `--allow-local-validators` is passed to `organon mcp`, `hub`, `serve`, or `cli node_complete`, failing any validator rejects `passed` and routes automatically through `node_fail` (`failure_class: "validator_failed"`), triggering bounded `on_fail` back-edges or human gate escalation.
 
 ## MCP Client Configuration
 

@@ -40,18 +40,19 @@ func (s *Service) ListRuns(ctx context.Context) ([]RunSummaryView, error) {
 				counts[n.Status]++
 			}
 			out = append(out, RunSummaryView{
-				RunID:         r.RunID,
-				GraphID:       r.GraphID,
-				Title:         r.Title,
-				Status:        r.Status,
-				Revision:      r.Revision,
-				TotalSteps:    r.TotalSteps,
-				MaxTotalSteps: r.MaxTotalSteps,
-				Counts:        counts,
-				OpenGateCount: len(openGates),
-				CreatedAt:     r.CreatedAt,
-				UpdatedAt:     r.UpdatedAt,
-				VisualizerURL: s.visualizerURL(r.RunID, ""),
+				RunID:          r.RunID,
+				GraphID:        r.GraphID,
+				Title:          r.Title,
+				Status:         r.Status,
+				Revision:       r.Revision,
+				TotalSteps:     r.TotalSteps,
+				MaxTotalSteps:  r.MaxTotalSteps,
+				Counts:         counts,
+				LockedTopology: r.LockedTopology,
+				OpenGateCount:  len(openGates),
+				CreatedAt:      r.CreatedAt,
+				UpdatedAt:      r.UpdatedAt,
+				VisualizerURL:  s.visualizerURL(r.RunID, ""),
 			})
 		}
 		return nil

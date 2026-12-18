@@ -8,6 +8,21 @@ type toolDefinition struct {
 }
 
 func toolDefinitions() []toolDefinition {
+	validatorSpecSchema := map[string]any{
+		"type":     "object",
+		"required": []string{"name", "kind"},
+		"properties": map[string]any{
+			"name":            map[string]any{"type": "string"},
+			"kind":            map[string]any{"type": "string", "enum": []string{"shell", "command", "file_exists", "file_contains"}},
+			"command":         map[string]any{"type": "string"},
+			"args":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"path":            map[string]any{"type": "string"},
+			"contains":        map[string]any{"type": "string"},
+			"work_dir":        map[string]any{"type": "string"},
+			"timeout_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": 300},
+		},
+	}
+
 	nodeSpecSchema := map[string]any{
 		"type":     "object",
 		"required": []string{"id", "kind", "title"},
@@ -25,7 +40,7 @@ func toolDefinitions() []toolDefinition {
 			"inputs":              map[string]any{"type": "object"},
 			"outputs":             map[string]any{"type": "object"},
 			"acceptance_criteria": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			"validators":          map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+			"validators":          map[string]any{"type": "array", "items": validatorSpecSchema},
 			"max_retries":         map[string]any{"type": "integer", "minimum": 1},
 		},
 	}
@@ -59,7 +74,7 @@ func toolDefinitions() []toolDefinition {
 	return []toolDefinition{
 		{
 			name:        "graph_submit",
-			description: "Create a new work-graph run from a declarative graph specification, validate cycles and isolation rules, activate initial root nodes, and return run_id and visualizer_url.",
+			description: "Create a new work-graph run from a declarative graph specification (with optional locked_topology immutability and node validators), validate cycles and isolation rules, activate initial root nodes, and return run_id and visualizer_url.",
 			mutating:    true,
 			inputSchema: map[string]any{
 				"type":     "object",
@@ -71,6 +86,7 @@ func toolDefinitions() []toolDefinition {
 					"state_schema":         map[string]any{"type": "object"},
 					"initial_state":        map[string]any{"type": "object"},
 					"strict_state":         map[string]any{"type": "boolean"},
+					"locked_topology":      map[string]any{"type": "boolean"},
 					"isolation_policy":     map[string]any{"type": "object"},
 					"default_cycle_budget": map[string]any{"type": "integer", "minimum": 1},
 					"max_total_steps":      map[string]any{"type": "integer", "minimum": 1},
@@ -82,7 +98,7 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			name:        "graph_expand",
-			description: "Dynamically insert a validated child subgraph beneath an existing node after capturing an automatic pre_expand checkpoint.",
+			description: "Dynamically insert a validated child subgraph beneath an existing node after capturing an automatic pre_expand checkpoint (rejected with ERR_TOPOLOGY_LOCKED when locked_topology is enabled).",
 			mutating:    true,
 			inputSchema: map[string]any{
 				"type":     "object",
@@ -101,7 +117,7 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			name:        "graph_patch",
-			description: "Apply validated surgical operations (add_node, update_node, add_edge, remove_edge, update_edge_budget) to non-completed portions of a run graph.",
+			description: "Apply validated surgical operations (add_node, update_node, add_edge, remove_edge, update_edge_budget) to non-completed portions of a run graph (rejected with ERR_TOPOLOGY_LOCKED when locked_topology is enabled).",
 			mutating:    true,
 			inputSchema: map[string]any{
 				"type":     "object",

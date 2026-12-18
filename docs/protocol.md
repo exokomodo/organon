@@ -12,9 +12,9 @@ All mutating tools accept an optional `idempotency_key` (safe retries without du
 
 | # | Tool | Mutating | Purpose |
 | --- | --- | --- | --- |
-| 1 | `graph_submit` | Yes | Submit a declarative DCG (`nodes`, `edges`, `state_schema`, optional `isolation_policy`), run Tarjan SCC bounded-cycle & cut-set validation, activate root nodes, and return `run_id` + `visualizer_url`. |
-| 2 | `graph_expand` | Yes | Capture an automatic `pre_expand` checkpoint, validate the combined post-expansion graph, and atomically insert child `nodes`, `edges`, `wire_exit_to`, and `state_schema_additions` beneath `parent_node_id`. |
-| 3 | `graph_patch` | Yes | Apply validated surgical operations (`add_node`, `update_node`, `add_edge`, `remove_edge`, `update_edge_budget`) to non-completed portions of a run graph. |
+| 1 | `graph_submit` | Yes | Submit a declarative DCG (`nodes`, `edges`, `state_schema`, optional `locked_topology` and `isolation_policy`), run Tarjan SCC bounded-cycle & cut-set validation, activate root nodes, and return `run_id` + `visualizer_url`. |
+| 2 | `graph_expand` | Yes | Capture an automatic `pre_expand` checkpoint, validate the combined post-expansion graph, and atomically insert child `nodes`, `edges`, `wire_exit_to`, and `state_schema_additions` beneath `parent_node_id` (rejected with `ERR_TOPOLOGY_LOCKED` when `locked_topology: true`). |
+| 3 | `graph_patch` | Yes | Apply validated surgical operations (`add_node`, `update_node`, `add_edge`, `remove_edge`, `update_edge_budget`) to non-completed portions of a run graph (rejected with `ERR_TOPOLOGY_LOCKED` when `locked_topology: true`). |
 | 4 | `graph_status` | No | Return the authoritative snapshot of a run: status, revision, step counters, status counts, `open_gates`, `active_cycles`, materialized `state`, `nodes`, `edges`, and `visualizer_url`. |
 | 5 | `graph_next_work` | No | Sweep expired leases and return ranked runnable `ready` nodes with compartment taint filtering, `reads_state`-redacted `state_slice`, `failure_context`, and `upstream_artifacts`. |
 | 6 | `node_claim` | Yes | Atomically claim a `ready` node via SQLite CAS, enforcing `isolation_policy` session taint rules, and return a fenced `lease_id`, `lease_expires_at`, and hydrated execution `context`. |
@@ -34,6 +34,11 @@ All mutating tools accept an optional `idempotency_key` (safe retries without du
 - **Node statuses:** `pending`, `ready`, `in_progress`, `blocked`, `passed`, `failed`, `skipped`
 - **Run statuses:** `created`, `running`, `waiting_gate`, `paused`, `completed`, `failed`, `aborted`
 - **Edge kinds:** `depends_on`, `on_pass`, `on_fail`, `conditional` (bounded safe expression DSL over `state`, `node`, `result`, `edge`; max AST depth `16`, max evaluation ops `256`)
+
+### Upfront Locked Graphs & Local Code-Check Validators
+
+- **`locked_topology: true`:** When set on `graph_submit`, the run's node/edge topology and validator checks become immutable to agent mutations; `graph_expand` and `graph_patch` return `ERR_TOPOLOGY_LOCKED` (`403`). Human operator actions (`pause`/`resume`, `gate_resolve`, `override`, `rollback`) remain available, and both `in_place` and `fork` rollbacks preserve `locked_topology`.
+- **`validators` + `--allow-local-validators`:** Each `NodeSpec` accepts `validators` (`shell`, `command`, `file_exists`, `file_contains`, `work_dir`, `timeout_seconds` up to 300s). When `--allow-local-validators` is enabled on `organon mcp`, `hub`, `serve`, or `cli node_complete`, failing any validator prevents `passed` and automatically routes through `node_fail` (`failure_class: "validator_failed"`, full `validator_results` diagnostics), triggering bounded `on_fail` cycles or gate escalation.
 
 ---
 
@@ -78,6 +83,7 @@ Errors use the canonical wire envelope:
 | `ERR_GATE_OPEN` | `409` | Gate is already open or operation is blocked by an unresolved gate. |
 | `ERR_ISOLATION_VIOLATION` | `403` | Path bypasses `required_cut_sets`, write targets a key outside `writes_state`, or invalid CSRF/Origin header on hub HTTP API. |
 | `ERR_CLEAN_ROOM_TAINT_VIOLATION` | `403` | Worker `session_id` attempted to claim a node in a compartment disjoint from one it previously accessed. |
+| `ERR_TOPOLOGY_LOCKED` | `403` | Attempted `graph_expand` or `graph_patch` on a run submitted with `locked_topology: true`. |
 
 ---
 

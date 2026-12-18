@@ -794,7 +794,7 @@ func writeEngineError(w http.ResponseWriter, err error) {
 		switch engErr.Code {
 		case engine.ErrNotFound:
 			status = http.StatusNotFound
-		case engine.ErrIsolationViolation, engine.ErrCleanRoomTaintViolation:
+		case engine.ErrIsolationViolation, engine.ErrCleanRoomTaintViolation, engine.ErrTopologyLocked:
 			status = http.StatusForbidden
 		case engine.ErrRevisionConflict,
 			engine.ErrNodeNotReady,

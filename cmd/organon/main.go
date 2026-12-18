@@ -99,6 +99,8 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		dbFlag               string
 		jsonFlag             string
 		jsonSet              bool
+		fileFlag             string
+		fileSet              bool
 		allowLocalValidators bool
 	)
 
@@ -106,6 +108,8 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	fs.SetOutput(stderr)
 	fs.StringVar(&dbFlag, "db", "", "override SQLite database path")
 	fs.StringVar(&jsonFlag, "json", "", "JSON request payload (reads stdin when omitted)")
+	fs.StringVar(&fileFlag, "file", "", "read JSON request payload from file path")
+	fs.StringVar(&fileFlag, "f", "", "read JSON request payload from file path")
 	fs.BoolVar(&allowLocalValidators, "allow-local-validators", false, "execute declared local shell/file validators during node_complete")
 
 	// Extract positional tool name regardless of whether flags appear before or after it.
@@ -124,7 +128,13 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		if arg == "--json" || arg == "-json" || strings.HasPrefix(arg, "--json=") || strings.HasPrefix(arg, "-json=") {
 			jsonSet = true
 		}
-		if (arg == "--db" || arg == "-db" || arg == "--json" || arg == "-json") && i+1 < len(args) {
+		if arg == "--file" || arg == "-file" || arg == "-f" ||
+			strings.HasPrefix(arg, "--file=") || strings.HasPrefix(arg, "-file=") || strings.HasPrefix(arg, "-f=") {
+			fileSet = true
+		}
+		if (arg == "--db" || arg == "-db" ||
+			arg == "--json" || arg == "-json" ||
+			arg == "--file" || arg == "-file" || arg == "-f") && i+1 < len(args) {
 			i++
 			flagArgs = append(flagArgs, args[i])
 		}
@@ -138,11 +148,23 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		printCLIUsage(stderr)
 		return 2
 	}
+	if jsonSet && fileSet {
+		_, _ = fmt.Fprintln(stderr, "cannot specify both --json and --file/-f")
+		return 2
+	}
 
 	var payload []byte
-	if jsonSet {
+	switch {
+	case jsonSet:
 		payload = []byte(jsonFlag)
-	} else {
+	case fileSet:
+		var err error
+		payload, err = os.ReadFile(fileFlag)
+		if err != nil {
+			writeJSON(stdout, stderr, engine.EnvelopeFromError(engine.NewError(engine.ErrInvalidSchema, fmt.Sprintf("read file %q: %v", fileFlag, err), nil)))
+			return 1
+		}
+	default:
 		var err error
 		payload, err = io.ReadAll(stdin)
 		if err != nil {
@@ -497,7 +519,7 @@ func writeJSON(stdout, stderr io.Writer, v any) int {
 
 func printCLIUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Usage:")
-	_, _ = fmt.Fprintln(w, "  organon cli <tool> [--db <path>] [--allow-local-validators] [--json '<payload>']")
+	_, _ = fmt.Fprintln(w, "  organon cli <tool> [--db <path>] [--allow-local-validators] [--json '<payload>' | --file <path>]")
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, "Tools:")
 	for _, name := range engine.ToolNames() {
@@ -513,9 +535,9 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, "Commands:")
 	_, _ = fmt.Fprintln(w, "  mcp       Start stdio MCP server (--db, --ui, --allow-local-validators)")
-	_, _ = fmt.Fprintln(w, "  hub       Start foreground hub daemon or run `hub ensure` (--db, --port, --idle-timeout, --json)")
-	_, _ = fmt.Fprintln(w, "  serve     Start foreground HTTP/SSE visualizer and optional `/mcp` Streamable HTTP endpoint (--mcp-http)")
-	_, _ = fmt.Fprintln(w, "  cli       Direct 1:1 JSON CLI parity for Organon graph tools (--db, --json, --allow-local-validators)")
+	_, _ = fmt.Fprintln(w, "  hub       Start foreground hub daemon or run `hub ensure` (--db, --port, --idle-timeout, --allow-local-validators, --json)")
+	_, _ = fmt.Fprintln(w, "  serve     Start foreground HTTP/SSE visualizer and optional `/mcp` Streamable HTTP endpoint (--mcp-http, --allow-local-validators)")
+	_, _ = fmt.Fprintln(w, "  cli       Direct 1:1 JSON CLI parity for Organon graph tools (--db, --json, --file/-f, --allow-local-validators)")
 	_, _ = fmt.Fprintln(w, "  version   Print binary version and Go runtime metadata (--json)")
 	_, _ = fmt.Fprintln(w, "  doctor    Inspect resolved XDG state, SQLite database paths, and live hub status (--db, --json)")
 	_, _ = fmt.Fprintln(w, "  help      Show this help message")

@@ -144,6 +144,7 @@ export interface GraphStatusResponse {
   total_steps: number;
   max_total_steps: number;
   counts: Record<string, number>;
+  locked_topology?: boolean;
   open_gates: GateView[];
   active_cycles: ActiveCycleView[];
   state?: Record<string, unknown>;
@@ -161,6 +162,7 @@ export interface RunSummaryView {
   total_steps: number;
   max_total_steps: number;
   counts: Record<string, number>;
+  locked_topology?: boolean;
   open_gate_count: number;
   created_at: string;
   updated_at: string;
