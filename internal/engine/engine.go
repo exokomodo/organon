@@ -2013,12 +2013,21 @@ func (s *Service) advanceGraph(ctx context.Context, tx *store.Tx, run *store.Run
 		if err := tx.UpdateRun(ctx, run); err != nil {
 			return nil, nil, err
 		}
+		evType := "run.status_changed"
+		switch newRunStatus {
+		case "completed":
+			evType = "run.completed"
+		case "failed":
+			evType = "run.failed"
+		case "aborted":
+			evType = "run.aborted"
+		}
 		if _, err := tx.AppendEvent(ctx, &store.EventRow{
 			RunID:         run.RunID,
 			TS:            nowStr,
 			ActorType:     "system",
 			ActorID:       "organon",
-			EventType:     "run.status_changed",
+			EventType:     evType,
 			GraphRevision: run.Revision,
 			PayloadJSON:   mapToJSON(map[string]any{"status": newRunStatus}),
 		}); err != nil {

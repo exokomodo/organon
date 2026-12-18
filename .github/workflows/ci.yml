@@ -31,11 +31,38 @@ jobs:
           go-version-file: "go.mod"
           cache: true
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
       - name: Download dependencies
         run: make deps
 
       - name: Build
-        run: make build
+        run: CGO_ENABLED=0 make build
 
-      - name: Test
-        run: make test
+      - name: Go tests (-race)
+        run: go test -count=1 -race ./...
+
+      - name: Lint (golangci-lint)
+        run: make check
+
+      - name: Frontend layout tests (Node 24)
+        run: node --test web/tests/layout.test.mjs
+
+      - name: Cross-compile checks (CGO_ENABLED=0)
+        run: |
+          set -euo pipefail
+          for target in linux/amd64 windows/amd64 darwin/arm64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            EXT=""
+            if [ "${GOOS}" = "windows" ]; then
+              EXT=".exe"
+            fi
+            echo "Cross-compiling ${GOOS}/${GOARCH}..."
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              go build -trimpath -o "/tmp/organon-${GOOS}-${GOARCH}${EXT}" ./cmd/organon
+          done
+          rm -f /tmp/organon-*

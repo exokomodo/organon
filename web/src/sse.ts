@@ -13,6 +13,7 @@ export type StreamConnectionState =
 
 const ORGANON_EVENT_TYPES = [
   "run.created",
+  "run.status_changed",
   "run.paused",
   "run.resumed",
   "run.completed",

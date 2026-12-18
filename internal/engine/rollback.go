@@ -689,6 +689,15 @@ func replayEventsOntoSnapshot(snap *store.CheckpointSnapshot, events []store.Eve
 				snap.Run.Status = st
 			}
 
+		case "run.completed":
+			snap.Run.Status = "completed"
+
+		case "run.failed":
+			snap.Run.Status = "failed"
+
+		case "run.aborted":
+			snap.Run.Status = "aborted"
+
 		case "run.paused":
 			snap.Run.Status = "paused"
 
