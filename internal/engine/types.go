@@ -656,6 +656,25 @@ type CheckpointView struct {
 	CreatedAt    string `json:"created_at"`
 }
 
+// CheckpointSnapshotView returns the decoded graph snapshot stored inside a checkpoint.
+type CheckpointSnapshotView struct {
+	EventSeq   int64          `json:"event_seq"`
+	Status     string         `json:"status"`
+	Revision   int            `json:"revision"`
+	TotalSteps int            `json:"total_steps"`
+	State      map[string]any `json:"state"`
+	Counts     map[string]int `json:"counts"`
+	Nodes      []NodeView     `json:"nodes"`
+	Edges      []EdgeView     `json:"edges"`
+	OpenGates  []GateView     `json:"open_gates"`
+}
+
+// CheckpointDetailView combines checkpoint metadata with its full decoded snapshot.
+type CheckpointDetailView struct {
+	Checkpoint CheckpointView         `json:"checkpoint"`
+	Snapshot   CheckpointSnapshotView `json:"snapshot"`
+}
+
 // SweptRunEvents pairs a run ID with the latest event sequence emitted during a lease sweep.
 type SweptRunEvents struct {
 	RunID    string `json:"run_id"`

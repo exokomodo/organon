@@ -50,6 +50,14 @@ build/go: ## Build Go codebase
 	mkdir -p ./build
 	$(GO) build -o $(EXE) $(MAIN)
 
+.PHONY: build/web
+build/web: ## Compile TypeScript web visualizer into internal/web/dist (requires Node.js)
+	cd web && npm run build
+
+.PHONY: test/web
+test/web: ## Run frontend layout and auth unit tests (requires Node.js 24+)
+	cd web && npm test
+
 .PHONY: clean
 clean: ## Clean build space
 	rm -rf \

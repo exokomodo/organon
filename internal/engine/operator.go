@@ -202,6 +202,80 @@ func (s *Service) ListCheckpoints(ctx context.Context, runID string) ([]Checkpoi
 	return out, nil
 }
 
+// GetCheckpointDetail returns checkpoint metadata together with its decoded graph snapshot.
+func (s *Service) GetCheckpointDetail(ctx context.Context, runID, checkpointID string) (*CheckpointDetailView, error) {
+	if strings.TrimSpace(runID) == "" || strings.TrimSpace(checkpointID) == "" {
+		return nil, NewError(ErrInvalidSchema, "run_id and checkpoint_id are required", nil)
+	}
+
+	var out *CheckpointDetailView
+	err := s.store.WithTx(ctx, func(tx *store.Tx) error {
+		if _, err := tx.GetRun(ctx, runID); err != nil {
+			return mapStoreNotFound(err)
+		}
+		chk, err := tx.GetCheckpoint(ctx, runID, checkpointID)
+		if err != nil {
+			return mapStoreNotFound(err)
+		}
+		snap, err := store.DecodeSnapshot(chk)
+		if err != nil {
+			return err
+		}
+
+		counts := map[string]int{
+			"pending":     0,
+			"ready":       0,
+			"in_progress": 0,
+			"blocked":     0,
+			"passed":      0,
+			"failed":      0,
+			"skipped":     0,
+		}
+		nodes := make([]NodeView, 0, len(snap.Nodes))
+		for _, n := range snap.Nodes {
+			counts[n.Status]++
+			nodes = append(nodes, toNodeView(n))
+		}
+		edges := make([]EdgeView, 0, len(snap.Edges))
+		for _, e := range snap.Edges {
+			edges = append(edges, toEdgeView(e))
+		}
+		openGates := make([]GateView, 0)
+		for _, g := range snap.Gates {
+			if g.Status == "open" {
+				openGates = append(openGates, toGateView(g))
+			}
+		}
+
+		out = &CheckpointDetailView{
+			Checkpoint: CheckpointView{
+				CheckpointID: chk.CheckpointID,
+				RunID:        chk.RunID,
+				EventSeq:     chk.EventSeq,
+				Label:        chk.Label,
+				Reason:       chk.Reason,
+				CreatedAt:    chk.CreatedAt,
+			},
+			Snapshot: CheckpointSnapshotView{
+				EventSeq:   snap.EventSeq,
+				Status:     snap.Run.Status,
+				Revision:   snap.Run.Revision,
+				TotalSteps: snap.Run.TotalSteps,
+				State:      decodeMap(snap.Run.StateJSON),
+				Counts:     counts,
+				Nodes:      nodes,
+				Edges:      edges,
+				OpenGates:  openGates,
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SweepAllExpiredLeases sweeps expired leases across all active runs and returns emitted run/seq pairs.
 func (s *Service) SweepAllExpiredLeases(ctx context.Context) ([]SweptRunEvents, error) {
 	now := s.now()

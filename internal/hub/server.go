@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"net"
 	"net/http"
@@ -20,6 +19,7 @@ import (
 
 	"github.com/exokomodo/organon/internal/engine"
 	"github.com/exokomodo/organon/internal/paths"
+	"github.com/exokomodo/organon/internal/web"
 )
 
 const (
@@ -309,18 +309,25 @@ func (s *Server) runIdleWatcher(ctx context.Context) {
 
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
+	webHandler := web.Handler()
 
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
-	mux.HandleFunc("GET /{$}", s.handleLandingPage)
-	mux.HandleFunc("GET /runs/{run_id}", s.handleLandingPage)
+	mux.Handle("GET /{$}", webHandler)
+	mux.Handle("GET /runs/{run_id}", webHandler)
+	mux.Handle("GET /assets/{file...}", webHandler)
+	mux.Handle("GET /app.js", webHandler)
+	mux.Handle("GET /styles.css", webHandler)
 
 	mux.HandleFunc("GET /api/runs", s.handleListRuns)
 	mux.HandleFunc("GET /api/runs/{run_id}", s.handleGetRun)
+	mux.HandleFunc("GET /api/runs/{run_id}/state", s.handleGetRunState)
 	mux.HandleFunc("GET /api/runs/{run_id}/nodes/{node_id}", s.handleGetNodeDetail)
 	mux.HandleFunc("GET /api/runs/{run_id}/stream", s.handleRunStream)
 	mux.HandleFunc("GET /api/runs/{run_id}/events", s.handleRunEvents)
 	mux.HandleFunc("GET /api/runs/{run_id}/checkpoints", s.handleListCheckpoints)
+	mux.HandleFunc("GET /api/runs/{run_id}/checkpoints/{checkpoint_id}", s.handleGetCheckpointDetail)
 
+	mux.Handle("POST /api/runs/{run_id}/checkpoints", s.requireCSRF(http.HandlerFunc(s.handleCreateCheckpoint)))
 	mux.Handle("POST /api/runs/{run_id}/gates/{gate_id}/resolve", s.requireCSRF(http.HandlerFunc(s.handleGateResolve)))
 	mux.Handle("POST /api/runs/{run_id}/nodes/{node_id}/override", s.requireCSRF(http.HandlerFunc(s.handleNodeOverride)))
 	mux.Handle("POST /api/runs/{run_id}/pause", s.requireCSRF(http.HandlerFunc(s.handleRunPause)))
@@ -392,42 +399,6 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleLandingPage(w http.ResponseWriter, r *http.Request) {
-	runs, err := s.svc.ListRuns(r.Context())
-	if err != nil {
-		writeEngineError(w, err)
-		return
-	}
-
-	var b strings.Builder
-	b.WriteString("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">")
-	b.WriteString("<title>Organon Local Hub</title>")
-	b.WriteString("<style>body{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;max-width:900px;margin:2rem auto;padding:0 1rem;background:#0f172a;color:#e2e8f0}a{color:#38bdf8}code{background:#1e293b;padding:.15rem .35rem;border-radius:4px}table{width:100%;border-collapse:collapse;margin-top:1rem}th,td{border-bottom:1px solid #334155;text-align:left;padding:.5rem}</style>")
-	b.WriteString("</head><body>")
-	b.WriteString("<h1>Organon Local Hub</h1>")
-	fmt.Fprintf(&b, "<p>PID <code>%d</code> &middot; Version <code>%s</code> &middot; DB <code>%s</code> &middot; <a href=\"/healthz\">/healthz</a> &middot; <a href=\"/api/runs\">/api/runs</a></p>",
-		s.info.PID, html.EscapeString(s.info.Version), html.EscapeString(s.info.DBPath))
-	b.WriteString("<p>Status placeholder page until Phase 3 embeds the interactive TypeScript graph visualizer.</p>")
-
-	if len(runs) == 0 {
-		b.WriteString("<p>No runs recorded yet.</p>")
-	} else {
-		b.WriteString("<table><thead><tr><th>Run ID</th><th>Title</th><th>Status</th><th>Rev</th><th>API</th><th>SSE</th></tr></thead><tbody>")
-		for _, run := range runs {
-			escID := html.EscapeString(run.RunID)
-			pathID := url.PathEscape(run.RunID)
-			fmt.Fprintf(&b, "<tr><td><code>%s</code></td><td>%s</td><td><code>%s</code></td><td>%d</td><td><a href=\"/api/runs/%s\">JSON</a></td><td><a href=\"/api/runs/%s/stream\">Stream</a></td></tr>",
-				escID, html.EscapeString(run.Title), html.EscapeString(run.Status), run.Revision, pathID, pathID)
-		}
-		b.WriteString("</tbody></table>")
-	}
-	b.WriteString("</body></html>\n")
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, b.String())
-}
-
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	runs, err := s.svc.ListRuns(r.Context())
 	if err != nil {
@@ -445,6 +416,16 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleGetRunState(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("run_id")
+	stateView, err := s.svc.GetRunState(r.Context(), runID)
+	if err != nil {
+		writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, stateView)
 }
 
 func (s *Server) handleGetNodeDetail(w http.ResponseWriter, r *http.Request) {
@@ -516,6 +497,33 @@ func (s *Server) handleListCheckpoints(w http.ResponseWriter, r *http.Request) {
 		"run_id":      runID,
 		"checkpoints": checkpoints,
 	})
+}
+
+func (s *Server) handleGetCheckpointDetail(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("run_id")
+	checkpointID := r.PathValue("checkpoint_id")
+	detail, err := s.svc.GetCheckpointDetail(r.Context(), runID, checkpointID)
+	if err != nil {
+		writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleCreateCheckpoint(w http.ResponseWriter, r *http.Request) {
+	var req engine.GraphCheckpointRequest
+	if err := decodeJSONBody(r, &req, false); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err)
+		return
+	}
+	req.RunID = r.PathValue("run_id")
+
+	resp, err := s.svc.GraphCheckpoint(r.Context(), req)
+	if err != nil {
+		writeEngineError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleRunStream(w http.ResponseWriter, r *http.Request) {

@@ -218,10 +218,14 @@ func TestHubHTTPAPICSRFAndOperatorControls(t *testing.T) {
 		t.Fatalf("expected visualizer_url to include hub token, got %q", sub.VisualizerURL)
 	}
 
-	// 3. GET /, /api/runs, /api/runs/{id}, /api/runs/{id}/nodes/{nid}, /api/runs/{id}/events, /api/runs/{id}/checkpoints.
+	// 3. GET /, /runs/{id}, /assets/app.js, /api/runs, /api/runs/{id}, /api/runs/{id}/nodes/{nid}, /api/runs/{id}/events, /api/runs/{id}/checkpoints.
 	resp, htmlBody := httpJSONRequest(t, http.MethodGet, info.BaseURL+"/", "", "", nil)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(htmlBody), sub.RunID) {
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(htmlBody), `id="app"`) {
 		t.Fatalf("GET / status=%d body=%s", resp.StatusCode, string(htmlBody))
+	}
+	resp, htmlBody = httpJSONRequest(t, http.MethodGet, info.BaseURL+"/runs/"+sub.RunID, "", "", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(htmlBody), `/assets/app.js`) {
+		t.Fatalf("GET /runs/{id} status=%d body=%s", resp.StatusCode, string(htmlBody))
 	}
 
 	resp, body := httpJSONRequest(t, http.MethodGet, info.BaseURL+"/api/runs", "", "", nil)

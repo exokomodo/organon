@@ -31,3 +31,6 @@ devenv.local.nix
 
 # direnv
 .direnv
+
+# Frontend Node dependencies (compiled assets live in internal/web/dist/)
+web/node_modules/
